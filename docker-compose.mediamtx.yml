@@ -1,0 +1,57 @@
+# MediaMTX live streaming for Naija Stream — local dev or a VPS.
+# Full guide: MEDIAMTX.md
+#
+# Local:
+#   export MEDIAMTX_AUTH_SECRET=<long random secret, same as backend>
+#   docker compose -f docker-compose.mediamtx.yml up -d --build
+#   Backend .env: MEDIAMTX_RTMP_PUBLISH_URL=rtmp://localhost:1935/live
+#                 MEDIAMTX_WHIP_BASE_URL=http://localhost:8889/live
+#                 MEDIAMTX_HLS_BASE_URL=http://localhost:8888/live
+#                 MEDIAMTX_API_URL=http://localhost:9997
+#                 MEDIAMTX_AUTH_SECRET=<same secret>
+#
+# VPS: same file; put HLS/WHIP behind HTTPS (Caddy/nginx), open
+# 1935/tcp (RTMP), 8888/tcp (HLS), 8889/tcp (WHIP), 8189/udp
+# (WebRTC media), set webrtcAdditionalHosts in mediamtx/mediamtx.yml
+# to the public IP/host, and add the production frontend origin to
+# hlsAllowOrigins/webrtcAllowOrigins there. Keep 9997 private.
+
+services:
+  mediamtx:
+    build: ./mediamtx
+    container_name: naija-stream-mediamtx
+    restart: unless-stopped
+    environment:
+      # Backend auth webhook (secret in query: MediaMTX cannot set
+      # headers on auth calls). MEDIAMTX_BACKEND_URL is where this
+      # container reaches the Go API: host.docker.internal for a
+      # backend running on the same machine, or the backend's
+      # private/public URL on a VPS.
+      MTX_AUTHHTTPADDRESS: ${MEDIAMTX_BACKEND_URL:-http://host.docker.internal:8080}/api/v1/webhooks/mediamtx/auth?secret=${MEDIAMTX_AUTH_SECRET:?set MEDIAMTX_AUTH_SECRET}
+      MEDIAMTX_BACKEND_URL: ${MEDIAMTX_BACKEND_URL:-http://host.docker.internal:8080}
+      MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?set MEDIAMTX_AUTH_SECRET}
+      # Recording upload to R2 (same values as the backend STORAGE_*).
+      # Leave unset to keep recordings local-only (no replay linking).
+      STORAGE_ENDPOINT: ${STORAGE_ENDPOINT:-}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:-}
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY:-}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY:-}
+      STORAGE_REGION: ${STORAGE_REGION:-auto}
+      MEDIAMTX_RECORDING_R2_PREFIX: ${MEDIAMTX_RECORDING_R2_PREFIX:-recordings}
+    ports:
+      - "1935:1935" # RTMP ingest (OBS)
+      - "8888:8888" # HLS playback
+      - "8889:8889" # WHIP/WebRTC signalling
+      - "8189:8189/udp" # WebRTC media
+      # Control API: localhost only, never public.
+      - "127.0.0.1:9997:9997"
+    volumes:
+      - ./mediamtx/mediamtx.yml:/mediamtx.yml:ro
+      - mediamtx-recordings:/recordings
+    extra_hosts:
+      # Lets the container reach a backend running on the host
+      # (Linux; Docker Desktop provides this name already).
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  mediamtx-recordings:

@@ -1,0 +1,126 @@
+# Naija Stream — Render blueprint (BACKEND ONLY).
+# Frontend deploys on Vercel, not Render (see RENDER-DEPLOYMENT.md).
+#
+# Use: Render dashboard -> New -> Blueprint -> pick the backend repo.
+# If the backend lives in a subfolder of a monorepo, set rootDir below
+# to that folder (e.g. rootDir: naija-stream-api-v1).
+#
+# Secrets marked sync: false are entered in the Render dashboard,
+# never committed. Replace every <...> placeholder after first deploy:
+#   <frontend> = your Vercel domain, e.g. naija-stream.vercel.app
+#   <backend>  = your Render domain, e.g. naija-stream-api.onrender.com
+
+services:
+  - type: web
+    name: naija-stream-api
+    runtime: docker
+    plan: free
+    # rootDir: naija-stream-api-v1   # uncomment if backend is in a subfolder
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      # --- Database: Supabase SESSION pooler URI (port 5432) ---
+      - key: DATABASE_URL
+        sync: false
+      # --- Secrets ---
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PLAYBACK_SIGNING_SECRET
+        generateValue: true
+      # --- Cross-site frontend (Vercel) ---
+      - key: FRONTEND_BASE_URL
+        value: https://<frontend>.vercel.app
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://<frontend>.vercel.app
+      - key: APP_BASE_URL
+        value: https://<backend>.onrender.com
+      - key: COOKIE_SAMESITE
+        value: None
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      # --- Paystack (test keys first) ---
+      - key: PAYSTACK_ENABLED
+        value: "true"
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: FLUTTERWAVE_ENABLED
+        value: "false"
+      # --- Email: Resend SMTP ---
+      - key: SMTP_HOST
+        value: smtp.resend.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USERNAME
+        value: resend
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        value: onboarding@resend.dev
+      # --- Google OAuth ---
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URL
+        value: https://<frontend>.vercel.app/auth/google/callback
+      # --- Live streaming: self-hosted MediaMTX on a VPS (see MEDIAMTX.md).
+      # MediaMTX does NOT run on Render: it needs open 1935/8888/8889 tcp
+      # + 8189 udp. These point the API at that VPS; leave the sync:false
+      # values unset until the VPS + DNS/HTTPS exist. ---
+      - key: MEDIAMTX_ENABLED
+        sync: false
+      - key: MEDIAMTX_RTMP_PUBLISH_URL
+        sync: false
+      - key: MEDIAMTX_WHIP_BASE_URL
+        sync: false
+      - key: MEDIAMTX_HLS_BASE_URL
+        sync: false
+      - key: MEDIAMTX_API_URL
+        sync: false
+      - key: MEDIAMTX_AUTH_SECRET
+        sync: false
+      - key: MEDIAMTX_RECORDING_ENABLED
+        value: "true"
+      - key: MEDIAMTX_RECORDING_R2_PREFIX
+        value: recordings
+      - key: MEDIAMTX_REPLAY_BASE_URL
+        sync: false
+      - key: MEDIAMTX_VIEWER_SYNC_INTERVAL_SECONDS
+        value: "15"
+      # --- Optional: Cloudflare Stream (OFF; MediaMTX is the live path)
+      # + R2 storage (leave unset until ready) ---
+      - key: CLOUDFLARE_STREAM_ENABLED
+        value: "false"
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_CUSTOMER_SUBDOMAIN
+        sync: false
+      - key: CLOUDFLARE_STREAM_SIGNING_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_STREAM_SIGNING_KEY_PEM
+        sync: false
+      - key: STORAGE_ENDPOINT
+        sync: false
+      - key: STORAGE_REGION
+        value: auto
+      - key: STORAGE_BUCKET
+        sync: false
+      - key: STORAGE_ACCESS_KEY
+        sync: false
+      - key: STORAGE_SECRET_KEY
+        sync: false
+      - key: STORAGE_PUBLIC_BASE
+        sync: false
+      - key: STORAGE_PRESIGN_TTL_MINUTES
+        value: "15"
+      - key: STORAGE_MAX_AUDIO_BYTES
+        sync: false
+      - key: STORAGE_MAX_VIDEO_BYTES
+        sync: false
+      - key: STORAGE_MAX_POSTER_BYTES
+        sync: false

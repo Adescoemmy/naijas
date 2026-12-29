@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+!.env.example
+*.md
+migrations
+*_test.go
+server
+tmp

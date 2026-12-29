@@ -1,0 +1,110 @@
+# MediaMTX configuration for Naija Stream live streaming.
+# See ../MEDIAMTX.md for the full setup (local + VPS), env vars and
+# the OBS / browser-WHIP / HLS flow.
+#
+# Ingest:  RTMP (OBS) on 1935, WebRTC/WHIP (browser) on 8889.
+# Output:  HLS on 8888. Control API on 9997 (keep private!).
+# Every publish/read is authorised by the backend:
+#   POST /api/v1/webhooks/mediamtx/auth?secret=<MEDIAMTX_AUTH_SECRET>
+# docker-compose.mediamtx.yml injects that URL via MTX_AUTHHTTPADDRESS;
+# when running the binary directly, replace the placeholder below.
+
+logLevel: info
+
+###############################################
+# Authentication — delegated to the Naija Stream backend.
+# Publish: stream key checked against the room's creator.
+# Read: signed playback URL (exp/sub/sig) verified.
+# API/metrics: user "mediamtx-api" + the shared secret.
+###############################################
+authMethod: http
+authHTTPAddress: http://host.docker.internal:8080/api/v1/webhooks/mediamtx/auth?secret=CHANGE_ME
+
+###############################################
+# Control API (viewer counts, kicking publishers).
+# NEVER expose 9997 publicly; bind it to localhost / a private
+# network and point MEDIAMTX_API_URL at it from the backend only.
+###############################################
+api: true
+apiAddress: :9997
+metrics: false
+pprof: false
+playback: false
+
+###############################################
+# Protocols we do not use
+###############################################
+rtsp: false
+srt: false
+moq: false
+
+###############################################
+# RTMP ingest (OBS)
+# OBS: Service=Custom, Server=rtmp://<host>:1935/live,
+# Stream Key=<room-uuid>?user=<creator-uuid>&pass=<stream key>
+# (the go-live setup screen shows both, copy-paste ready).
+# For RTMPS (1936) set rtmpEncryption + a publicly trusted cert;
+# OBS rejects self-signed certificates.
+###############################################
+rtmp: true
+rtmpAddress: :1935
+rtmpEncryption: "no" # "no" | "strict" | "optional" (RTMPS)
+
+###############################################
+# HLS output (viewers)
+# Playlist: http://<host>:8888/live/<room-uuid>/index.m3u8
+# Viewers only receive it signed, from the playback endpoint.
+# hlsAllowOrigins must list the exact frontend origin(s): HLS
+# sessions use cookies, and browsers refuse credentialed CORS
+# with "*". Add the production Vercel origin before deploying.
+# mpegts = maximum player compatibility (hls.js + native Safari);
+# latency is a few seconds. lowLatency is possible later.
+###############################################
+hls: true
+hlsAddress: :8888
+hlsEncryption: false
+hlsAllowOrigins: ["http://localhost:3000", "http://127.0.0.1:3000"]
+hlsAlwaysRemux: true
+hlsVariant: mpegts
+hlsSegmentCount: 7
+hlsSegmentDuration: 2s
+
+###############################################
+# WebRTC / WHIP ingest (browser go-live, OBS WHIP)
+# WHIP endpoint: http://<host>:8889/live/<room-uuid>/whip
+# Auth: Basic <creator-uuid>:<stream key> or Bearer token.
+# Behind NAT/Docker on a VPS, set webrtcAdditionalHosts to the
+# public IP/hostname and open 8189/udp. Production WHIP needs
+# HTTPS (browsers require a secure context for camera/mic anyway):
+# terminate TLS in a reverse proxy or set webrtcEncryption + cert.
+###############################################
+webrtc: true
+webrtcAddress: :8889
+webrtcEncryption: false
+webrtcAllowOrigins: ["http://localhost:3000", "http://127.0.0.1:3000"]
+webrtcLocalUDPAddress: :8189
+webrtcAdditionalHosts: []
+
+###############################################
+# Paths: one per live room, live/<room-uuid>.
+# Recording writes fMP4 segments to /recordings/live/<room>/…;
+# the segment-complete hook uploads to R2 and notifies the
+# backend, which links the replay. One 6h segment per broadcast
+# (longer broadcasts split; see MEDIAMTX.md). Local files are
+# deleted after 7 days — R2 is the durable copy.
+###############################################
+paths:
+  "~^live/[0-9a-fA-F-]{36}$":
+    source: publisher
+    overridePublisher: false
+    record: true
+    recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z
+    recordFormat: fmp4
+    recordSegmentDuration: 6h
+    recordDeleteAfter: 7d
+    runOnAvailable: /scripts/on-event.sh available
+    runOnUnavailable: /scripts/on-event.sh unavailable
+    runOnRecordSegmentComplete: /scripts/on-record-complete.sh
+  all_others:
+    source: publisher
+    record: false

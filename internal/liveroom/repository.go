@@ -7,12 +7,25 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"naija-stream-auth/internal/storage"
 )
 
 var ErrNotFound = errors.New("liveroom: not found")
 
 type Repository struct {
 	pool *pgxpool.Pool
+	// Storage resolves image object keys into display URLs.
+	// Nil-safe filtering still applies. Wired in main.go.
+	Storage *storage.Client
+}
+
+func (r *Repository) imageURL(stored *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImageURL(stored)
+	}
+	return r.Storage.ResolveImageURL(stored)
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {

@@ -240,8 +240,22 @@ func main() {
 	uploadService := &upload.Service{Storage: storageClient, Store: upload.NewRepository(pool),
 		Limits: upload.Limits{AudioBytes: cfg.StorageMaxAudioBytes,
 			VideoBytes: cfg.StorageMaxVideoBytes, PosterBytes: cfg.StorageMaxPosterBytes}}
+	// Every repository that returns an image field resolves stored
+	// upload keys through this client (public base, else signed
+	// GET, else omitted — never a bare key or dead Stitch URL).
+	userRepo.Storage = storageClient
+	eventRepo.Storage = storageClient
+	roomRepo.Storage = storageClient
+	giftRepo.Storage = storageClient
+	creatorRepo.Storage = storageClient
+	discoveryRepo.Storage = storageClient
+	forumRepo.Storage = storageClient
 	mediaRepo.Storage = storageClient
 	streamHandler.Storage = storageClient
+	// Image attach flows (avatar/banner, event poster, playlist
+	// cover) verify the caller's own upload before storing its key.
+	authHandler.Uploads = uploadService
+	eventHandler.Uploads = uploadService
 	streamHandler.PlaybackTTL = time.Duration(cfg.PlaybackTTLMinutes) * time.Minute
 	creatorHandler := &creator.Handler{Creators: creatorRepo, Users: userRepo, Media: mediaRepo, Uploads: uploadService, Paystack: paystackClient, Flutterwave: flutterwaveClient}
 	subscriptionHandler := &subscription.Handler{Subscriptions: subscriptionRepo}
@@ -251,7 +265,8 @@ func main() {
 	reportHandler := &report.Handler{Reports: reportRepo}
 	discoveryHandler := &discovery.Handler{Discovery: discoveryRepo, Events: eventRepo, Forum: forumRepo, Rooms: roomRepo, Media: mediaRepo}
 	mediaHandler := &media.Handler{Media: mediaRepo, Subscriptions: subscriptionRepo, Signer: signer,
-		Storage: storageClient, PlaybackTTL: time.Duration(cfg.PlaybackTTLMinutes) * time.Minute}
+		Storage: storageClient, PlaybackTTL: time.Duration(cfg.PlaybackTTLMinutes) * time.Minute,
+		Uploads: uploadService}
 	adminHandler := &admin.Handler{
 		Users:          userRepo,
 		Creators:       creatorRepo,
@@ -276,6 +291,8 @@ func main() {
 		Events:         eventRepo,
 		Media:          mediaRepo,
 		Subscriptions:  subscriptionRepo,
+		Gifts:          giftRepo,
+		Uploads:        uploadService,
 	}
 	uploadHandler := &upload.Handler{Service: uploadService,
 		PresignTTL: time.Duration(cfg.StoragePresignTTLMinutes) * time.Minute}

@@ -12,10 +12,29 @@ import (
 
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/middleware"
+	"naija-stream-auth/internal/upload"
 )
 
 type Handler struct {
 	Events *Repository
+	// Uploads verifies poster attaches: poster_url/poster_object_key
+	// must be the creator's own uploaded image (kind=poster via
+	// POST /creator/uploads/presign+confirm); the object key is
+	// stored. Nil/unconfigured: poster changes answer 501.
+	Uploads *upload.Service
+}
+
+// posterField resolves a create/patch poster reference to the stored
+// value (verified object key), honouring the echo-current no-op.
+func (h *Handler) posterField(r *http.Request, creatorID uuid.UUID, ref, current *string) (*string, error) {
+	if ref == nil {
+		return nil, nil
+	}
+	if h.Uploads == nil {
+		return nil, &upload.ValidationError{Code: "STORAGE_NOT_CONFIGURED",
+			Message: "uploads are not configured yet — storage credentials are missing"}
+	}
+	return h.Uploads.ImageField(r.Context(), creatorID, ref, current)
 }
 
 // ---------- Public endpoints ----------
@@ -169,15 +188,16 @@ func (h *Handler) LeaveWaitlist(w http.ResponseWriter, r *http.Request) {
 // ---------- Creator-only endpoints (mount behind RequireAuth + RequireRole) ----------
 
 type createEventRequest struct {
-	Slug        string     `json:"slug"` // optional; generated from the title when omitted
-	Title       string     `json:"title"`
-	Category    string     `json:"category"`
-	Description *string    `json:"description"`
-	Venue       *string    `json:"venue"`
-	PosterURL   *string    `json:"poster_url"`
-	TrailerURL  *string    `json:"trailer_url"`
-	StartsAt    *time.Time `json:"starts_at"`
-	Status      string     `json:"status"` // draft (default) or scheduled
+	Slug            string     `json:"slug"` // optional; generated from the title when omitted
+	Title           string     `json:"title"`
+	Category        string     `json:"category"`
+	Description     *string    `json:"description"`
+	Venue           *string    `json:"venue"`
+	PosterURL       *string    `json:"poster_url"`
+	PosterObjectKey *string    `json:"poster_object_key"`
+	TrailerURL      *string    `json:"trailer_url"`
+	StartsAt        *time.Time `json:"starts_at"`
+	Status          string     `json:"status"` // draft (default) or scheduled
 }
 
 // Create lets a creator create an event from the studio form, including
@@ -208,6 +228,16 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	posterRef := req.PosterURL
+	if req.PosterObjectKey != nil {
+		posterRef = req.PosterObjectKey
+	}
+	poster, err := h.posterField(r, creatorID, posterRef, nil)
+	if err != nil {
+		upload.WriteError(w, err)
+		return
+	}
+	req.PosterURL = poster
 
 	e, err := h.Events.CreateFull(r.Context(), creatorID, req.Slug, req.Title, req.Category, req.Status,
 		req.Description, req.Venue, req.PosterURL, req.TrailerURL, req.StartsAt)
@@ -263,17 +293,18 @@ func (h *Handler) ListOwn(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchEventRequest struct {
-	Title       *string    `json:"title"`
-	Description *string    `json:"description"`
-	Category    *string    `json:"category"`
-	Venue       *string    `json:"venue"`
-	PosterURL   *string    `json:"poster_url"`
-	TrailerURL  *string    `json:"trailer_url"`
-	Status      *string    `json:"status"`
-	StartsAt    *time.Time `json:"starts_at"`
-	EndsAt      *time.Time `json:"ends_at"`
-	AllowGifts  *bool      `json:"allow_gifts"`
-	IsFeatured  *bool      `json:"is_featured"`
+	Title           *string    `json:"title"`
+	Description     *string    `json:"description"`
+	Category        *string    `json:"category"`
+	Venue           *string    `json:"venue"`
+	PosterURL       *string    `json:"poster_url"`
+	PosterObjectKey *string    `json:"poster_object_key"`
+	TrailerURL      *string    `json:"trailer_url"`
+	Status          *string    `json:"status"`
+	StartsAt        *time.Time `json:"starts_at"`
+	EndsAt          *time.Time `json:"ends_at"`
+	AllowGifts      *bool      `json:"allow_gifts"`
+	IsFeatured      *bool      `json:"is_featured"`
 }
 
 var validEventStatuses = map[string]bool{
@@ -302,6 +333,25 @@ func (h *Handler) PatchOwn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
+	}
+	posterRef := req.PosterURL
+	if req.PosterObjectKey != nil {
+		posterRef = req.PosterObjectKey
+	}
+	if posterRef != nil {
+		// Current poster (resolved) lets an echoed display URL pass
+		// as a no-op instead of failing the own-upload check.
+		var current *string
+		if existing, err := h.Events.FindByID(r.Context(), eventID); err == nil &&
+			existing.CreatorID == creatorID {
+			current = existing.PosterURL
+		}
+		poster, err := h.posterField(r, creatorID, posterRef, current)
+		if err != nil {
+			upload.WriteError(w, err)
+			return
+		}
+		req.PosterURL = poster
 	}
 	e, err := h.Events.UpdateOwned(r.Context(), creatorID, eventID, EventPatch{
 		Title: req.Title, Description: req.Description, Category: req.Category,

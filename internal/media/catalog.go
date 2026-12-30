@@ -229,7 +229,7 @@ func (r *Repository) DeleteContent(ctx context.Context, creatorID, assetID uuid.
 // ---- Creator albums (music) ----
 
 // AlbumInput is a studio album creation; CoverObjectKey is a verified
-// poster upload, CoverURL an external/public artwork URL.
+// poster upload; CoverURL stores the same object key.
 type AlbumInput struct {
 	Title          string
 	Genre          string
@@ -618,6 +618,8 @@ func (r *Repository) ListArtists(ctx context.Context, query string, limit, offse
 			&a.FollowerCount, &a.VerifiedBadge); err != nil {
 			return nil, err
 		}
+		a.AvatarURL = r.imageURL(a.AvatarURL)
+		a.BannerURL = r.imageURL(a.BannerURL)
 		artists = append(artists, a)
 		ids = append(ids, a.ID)
 	}

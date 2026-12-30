@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -444,44 +445,52 @@ func (h *MediaMTXHandler) RecordingComplete(w http.ResponseWriter, r *http.Reque
 }
 
 // SyncViewerCountsOnce pulls reader counts for every live room from
-// the control API, stores them, and broadcasts viewer.count. Rooms
-// whose path is not ready are left alone — the unavailable hook owns
-// ending rooms, a transient API hiccup must not.
+// the control API in ONE paths/list call, stores them, and broadcasts
+// viewer.count. Rooms with no publisher on MediaMTX (seeded rooms,
+// encoder not started yet) are absent from the list and left alone —
+// the unavailable hook owns ending rooms, and polling paths/get per
+// room made MediaMTX log "ERR [API] path not found" every interval.
+// A sync failure is returned for logging only; it never touches room
+// status and cannot break go-live.
 func (h *MediaMTXHandler) SyncViewerCountsOnce(ctx context.Context) error {
 	if h == nil || !h.Config.APIConfigured() {
 		return nil
 	}
 	roomIDs, err := h.Rooms.ListLiveRoomIDs(ctx, 200)
 	if err != nil {
+		return fmt.Errorf("list live rooms: %w", err)
+	}
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	states, err := h.Config.ViewerCounts(ctx, roomIDs)
+	if err != nil {
 		return err
 	}
 	var firstErr error
 	for _, roomID := range roomIDs {
-		count, ready, err := h.Config.ViewerCount(ctx, roomID)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+		state, ok := states[roomID]
+		if !ok || !state.Ready {
 			continue
 		}
-		if !ready {
-			continue
-		}
-		if err := h.Rooms.SetViewerCount(ctx, roomID, count); err != nil {
+		if err := h.Rooms.SetViewerCount(ctx, roomID, state.Count); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
 		h.Hub.Broadcast(ws.RoomChannel(roomID), "viewer.count", map[string]interface{}{
-			"room_id": roomID, "viewer_count": count, "source": "mediamtx",
+			"room_id": roomID, "viewer_count": state.Count, "source": "mediamtx",
 		})
 	}
 	return firstErr
 }
 
 // RunViewerSync loops SyncViewerCountsOnce until ctx is done. Started
-// from main when the control API is configured.
+// from main when the control API is configured. It is fully isolated
+// from request handling: failures (or even a panic) only log, with
+// identical consecutive errors logged once so a MediaMTX outage does
+// not flood the backend log every interval.
 func (h *MediaMTXHandler) RunViewerSync(ctx context.Context) {
 	interval := time.Duration(h.Config.ViewerSyncIntervalSeconds) * time.Second
 	if interval <= 0 || !h.Config.APIConfigured() {
@@ -489,13 +498,27 @@ func (h *MediaMTXHandler) RunViewerSync(ctx context.Context) {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	lastErr := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := h.SyncViewerCountsOnce(ctx); err != nil {
-				log.Printf("mediamtx: viewer count sync: %v", err)
+			err := func() (err error) {
+				defer func() {
+					if rec := recover(); rec != nil {
+						err = fmt.Errorf("panic: %v", rec)
+					}
+				}()
+				return h.SyncViewerCountsOnce(ctx)
+			}()
+			switch {
+			case err == nil && lastErr != "":
+				log.Printf("mediamtx: viewer count sync recovered")
+				lastErr = ""
+			case err != nil && err.Error() != lastErr:
+				log.Printf("mediamtx: viewer count sync: %v (go-live unaffected; will log again only if the error changes)", err)
+				lastErr = err.Error()
 			}
 		}
 	}

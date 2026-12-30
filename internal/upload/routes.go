@@ -22,4 +22,13 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager, crea
 		Post("/creator/uploads/confirm", h.Confirm)
 	r.With(appmw.RequireAuth(jwtManager), appmw.RequireCreator(creatorRepo)).
 		Delete("/creator/uploads", h.DeleteFile)
+
+	// Generic image uploads for any signed-in user (avatar, banner,
+	// playlist cover): same presign/confirm/delete, image kinds
+	// only. The object key still lands under the caller's own
+	// uploads/<user-id>/ prefix, so attach checks work identically.
+	imageHandler := &Handler{Service: h.Service, PresignTTL: h.PresignTTL, ImageOnly: true}
+	r.With(appmw.RequireAuth(jwtManager)).Post("/uploads/presign", imageHandler.Presign)
+	r.With(appmw.RequireAuth(jwtManager)).Post("/uploads/confirm", imageHandler.Confirm)
+	r.With(appmw.RequireAuth(jwtManager)).Delete("/uploads", imageHandler.DeleteFile)
 }

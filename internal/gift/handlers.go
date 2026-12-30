@@ -65,15 +65,18 @@ type sendGiftResponse struct {
 
 // giftBroadcastPayload is the gift.sent WS payload. Split out so its shape
 // (sender_handle + stage totals the room UI animates) is unit-testable.
-func giftBroadcastPayload(giftTxID, roomID, senderID, creatorID uuid.UUID, senderHandle, giftCode, giftName string, quantity, totalCoins, stageRaised, stageGoal int, message *string) map[string]interface{} {
+func giftBroadcastPayload(giftTxID, roomID, senderID, creatorID uuid.UUID, senderHandle, giftCode, giftName string, iconURL *string, quantity, totalCoins, stageRaised, stageGoal int, message *string) map[string]interface{} {
 	return map[string]interface{}{
-		"transaction_id":     giftTxID,
-		"room_id":            roomID,
-		"sender_id":          senderID,
-		"sender_handle":      senderHandle,
-		"creator_id":         creatorID,
-		"gift_code":          giftCode,
-		"gift_name":          giftName,
+		"transaction_id": giftTxID,
+		"room_id":        roomID,
+		"sender_id":      senderID,
+		"sender_handle":  senderHandle,
+		"creator_id":     creatorID,
+		"gift_code":      giftCode,
+		"gift_name":      giftName,
+		// Resolved uploaded icon URL, or null when the gift has no
+		// uploaded icon (frontend uses its bundled artwork by code).
+		"icon_url":           iconURL,
 		"quantity":           quantity,
 		"total_coins":        totalCoins,
 		"stage_raised_coins": stageRaised,
@@ -180,7 +183,7 @@ func (h *Handler) SendGift(w http.ResponseWriter, r *http.Request) {
 	stageRaised := room.StageRaisedCoins + totalCoins
 	h.Hub.Broadcast(ws.RoomChannel(roomID), "gift.sent", giftBroadcastPayload(
 		giftTxID, roomID, senderID, room.CreatorID,
-		h.Gifts.SenderHandle(ctx, senderID), item.Code, item.Name,
+		h.Gifts.SenderHandle(ctx, senderID), item.Code, item.Name, item.IconURL,
 		req.Quantity, totalCoins, stageRaised, room.StageGoalCoins, req.Message))
 	h.Hub.Broadcast(ws.UserChannel(senderID), "wallet.updated", map[string]interface{}{
 		"user_id": senderID,

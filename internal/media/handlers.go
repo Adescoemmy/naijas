@@ -14,6 +14,7 @@ import (
 	"naija-stream-auth/internal/security"
 	"naija-stream-auth/internal/storage"
 	"naija-stream-auth/internal/subscription"
+	"naija-stream-auth/internal/upload"
 )
 
 type Handler struct {
@@ -28,6 +29,22 @@ type Handler struct {
 	Storage *storage.Client
 	// PlaybackTTL is the signed-URL lifetime; zero means 2h.
 	PlaybackTTL time.Duration
+	// Uploads verifies playlist cover attaches (own uploaded image
+	// via POST /uploads/presign+confirm, kind=playlist_cover).
+	Uploads *upload.Service
+}
+
+// playlistCoverField resolves a cover reference to the stored value
+// (verified object key), honouring the echo-current no-op.
+func (h *Handler) playlistCoverField(r *http.Request, userID uuid.UUID, ref, current *string) (*string, error) {
+	if ref == nil {
+		return nil, nil
+	}
+	if h.Uploads == nil {
+		return nil, &upload.ValidationError{Code: "STORAGE_NOT_CONFIGURED",
+			Message: "uploads are not configured yet — storage credentials are missing"}
+	}
+	return h.Uploads.ImageField(r.Context(), userID, ref, current)
 }
 
 // ListMusic backs GET /music: every music-home section in one call
@@ -157,7 +174,12 @@ func (h *Handler) AlbumDetail(w http.ResponseWriter, r *http.Request) {
 type createPlaylistRequest struct {
 	Title       string  `json:"title"`
 	Description *string `json:"description"`
-	IsPublic    bool    `json:"is_public"`
+	// CoverURL/CoverObjectKey: the caller's own uploaded cover
+	// image (object key or display URL). External/dead URLs are
+	// rejected.
+	CoverURL       *string `json:"cover_url"`
+	CoverObjectKey *string `json:"cover_object_key"`
+	IsPublic       bool    `json:"is_public"`
 }
 
 func (h *Handler) CreatePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +197,16 @@ func (h *Handler) CreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	p, err := h.Media.CreatePlaylist(r.Context(), userID, req.Title, req.Description, req.IsPublic)
+	coverRef := req.CoverURL
+	if req.CoverObjectKey != nil {
+		coverRef = req.CoverObjectKey
+	}
+	cover, err := h.playlistCoverField(r, userID, coverRef, nil)
+	if err != nil {
+		upload.WriteError(w, err)
+		return
+	}
+	p, err := h.Media.CreatePlaylist(r.Context(), userID, req.Title, req.Description, cover, req.IsPublic)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return

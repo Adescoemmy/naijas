@@ -14,6 +14,7 @@ import (
 
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/security"
+	"naija-stream-auth/internal/storage"
 	"naija-stream-auth/internal/user"
 )
 
@@ -294,7 +295,9 @@ func (h *Handler) createGoogleUser(ctx context.Context, profile googleProfile) (
 		fullName = deriveHandle(profile.Email)
 	}
 	var avatarURL *string
-	if profile.Picture != "" {
+	// The Google profile picture is the one external image stored
+	// as-is (lh3…/a/…); a dead Stitch-style aida URL never is.
+	if profile.Picture != "" && !storage.IsDeadImageURL(profile.Picture) {
 		avatarURL = &profile.Picture
 	}
 

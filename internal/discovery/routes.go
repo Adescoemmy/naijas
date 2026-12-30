@@ -15,6 +15,8 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/search", h.Search)
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/creators", h.ListCreators)
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/creators/{handle}", h.CreatorDetail)
+	r.With(appmw.OptionalAuth(jwtManager)).Get("/creators/{handle}/posts", h.CreatorPosts)
+	r.With(appmw.OptionalAuth(jwtManager)).Get("/venues", h.Venues)
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/landing", h.Landing)
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/artists/{handle}", h.Artist)
 

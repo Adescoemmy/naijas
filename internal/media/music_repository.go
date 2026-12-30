@@ -434,17 +434,18 @@ func (r *Repository) Genres(ctx context.Context) ([]GenreSummary, error) {
 // UpdatePlaylist edits the owner's playlist metadata. Nil fields are
 // left unchanged. ErrNotFound when the playlist does not exist or
 // belongs to someone else (no existence leak).
-func (r *Repository) UpdatePlaylist(ctx context.Context, userID, playlistID uuid.UUID, title, description *string, isPublic *bool) (*Playlist, error) {
+func (r *Repository) UpdatePlaylist(ctx context.Context, userID, playlistID uuid.UUID, title, description, coverURL *string, isPublic *bool) (*Playlist, error) {
 	var p Playlist
 	err := r.pool.QueryRow(ctx, `
 		UPDATE playlists SET
 			title = COALESCE($3::text, title),
 			description = COALESCE($4::text, description),
-			is_public = COALESCE($5::boolean, is_public),
+			cover_url = COALESCE($5::text, cover_url),
+			is_public = COALESCE($6::boolean, is_public),
 			updated_at = now()
 		WHERE id = $1 AND user_id = $2
 		RETURNING id, user_id, title, description, cover_url, is_public, created_at, updated_at`,
-		playlistID, userID, title, description, isPublic).
+		playlistID, userID, title, description, coverURL, isPublic).
 		Scan(&p.ID, &p.UserID, &p.Title, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// No row updated: missing or not the owner's.
@@ -453,6 +454,7 @@ func (r *Repository) UpdatePlaylist(ctx context.Context, userID, playlistID uuid
 	if err != nil {
 		return nil, err
 	}
+	p.CoverURL = r.resolveCoverURL(p.CoverURL, nil)
 	return &p, nil
 }
 

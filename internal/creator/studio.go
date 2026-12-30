@@ -49,6 +49,10 @@ func (r *Repository) StudioProfile(ctx context.Context, userID uuid.UUID) (*Stud
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if err == nil {
+		p.AvatarURL = r.imageURL(p.AvatarURL)
+		p.BannerURL = r.imageURL(p.BannerURL)
+	}
 	return &p, err
 }
 
@@ -93,6 +97,14 @@ func (r *Repository) UpdateStudioProfile(ctx context.Context, userID uuid.UUID, 
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	// Keep users.banner_url in step (PATCH /me reads it first for
+	// the public profile). Best-effort: before migrations/005 the
+	// column does not exist and creator_profiles is the only copy.
+	if p.BannerURL != nil {
+		_, _ = r.pool.Exec(ctx,
+			`UPDATE users SET banner_url = $2, updated_at = now() WHERE id = $1`,
+			userID, p.BannerURL)
 	}
 	return r.StudioProfile(ctx, userID)
 }
@@ -142,6 +154,7 @@ func (r *Repository) ListBroadcasts(ctx context.Context, creatorID uuid.UUID, li
 			&b.ReplayOn, &b.StartedAt, &b.EndedAt, &b.CreatedAt); err != nil {
 			return nil, err
 		}
+		b.PosterURL = r.imageURL(b.PosterURL)
 		items = append(items, b)
 	}
 	return items, rows.Err()
@@ -217,6 +230,7 @@ func (r *Repository) AudienceComments(ctx context.Context, creatorID uuid.UUID, 
 			&c.AvatarURL, &c.MessageType, &c.Body, &c.IsPinned, &c.CreatedAt); err != nil {
 			return nil, err
 		}
+		c.AvatarURL = r.imageURL(c.AvatarURL)
 		comments = append(comments, c)
 	}
 	return comments, rows.Err()
@@ -239,6 +253,7 @@ func (r *Repository) ListBlockedUsers(ctx context.Context, creatorID uuid.UUID) 
 		if err := rows.Scan(&b.UserID, &b.FullName, &b.Handle, &b.AvatarURL, &b.CreatedAt); err != nil {
 			return nil, err
 		}
+		b.AvatarURL = r.imageURL(b.AvatarURL)
 		blocked = append(blocked, b)
 	}
 	return blocked, rows.Err()
@@ -330,6 +345,8 @@ func (r *Repository) ListApplications(ctx context.Context, limit int) ([]Creator
 			&a.CreatedAt, &a.UpdatedAt); err != nil {
 			return nil, err
 		}
+		a.AvatarURL = r.imageURL(a.AvatarURL)
+		a.BannerURL = r.imageURL(a.BannerURL)
 		apps = append(apps, a)
 	}
 	return apps, rows.Err()
@@ -363,9 +380,13 @@ type patchProfileRequest struct {
 	StageName *string `json:"stage_name"`
 	Category  *string `json:"category"`
 	Bio       *string `json:"bio"`
-	BannerURL *string `json:"banner_url"`
-	FullName  *string `json:"full_name"`
-	AvatarURL *string `json:"avatar_url"`
+	// Banner/Avatar accept the creator's own uploaded image (object
+	// key or display URL); *_object_key are the explicit spellings.
+	BannerURL       *string `json:"banner_url"`
+	BannerObjectKey *string `json:"banner_object_key"`
+	FullName        *string `json:"full_name"`
+	AvatarURL       *string `json:"avatar_url"`
+	AvatarObjectKey *string `json:"avatar_object_key"`
 }
 
 func (h *Handler) PatchProfile(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +398,38 @@ func (h *Handler) PatchProfile(w http.ResponseWriter, r *http.Request) {
 	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	avatarRef := req.AvatarURL
+	if req.AvatarObjectKey != nil {
+		avatarRef = req.AvatarObjectKey
+	}
+	bannerRef := req.BannerURL
+	if req.BannerObjectKey != nil {
+		bannerRef = req.BannerObjectKey
+	}
+	if avatarRef != nil || bannerRef != nil {
+		if h.Uploads == nil {
+			httputil.ErrorCode(w, http.StatusNotImplemented, "STORAGE_NOT_CONFIGURED",
+				"uploads are not configured yet — storage credentials are missing")
+			return
+		}
+		current, err := h.Creators.StudioProfile(r.Context(), creatorID)
+		if err != nil {
+			httputil.Error(w, http.StatusNotFound, "creator profile not found")
+			return
+		}
+		avatar, err := h.Uploads.ImageField(r.Context(), creatorID, avatarRef, current.AvatarURL)
+		if err != nil {
+			writeUploadError(w, err)
+			return
+		}
+		req.AvatarURL = avatar
+		banner, err := h.Uploads.ImageField(r.Context(), creatorID, bannerRef, current.BannerURL)
+		if err != nil {
+			writeUploadError(w, err)
+			return
+		}
+		req.BannerURL = banner
 	}
 	profile, err := h.Creators.UpdateStudioProfile(r.Context(), creatorID, ProfilePatch{
 		StageName: req.StageName, Category: req.Category, Bio: req.Bio,

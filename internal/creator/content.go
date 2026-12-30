@@ -115,28 +115,26 @@ func (h *Handler) contentInputFromRequest(
 			Message: "object_key must be an uploaded file key or an http(s) playback URL"}
 	}
 
-	// Poster/cover: an uploaded image key (verified) or an external
-	// artwork URL. A cover_url that is really an object key is
-	// treated as the former.
-	coverKey := strings.TrimSpace(req.CoverObjectKey)
-	if coverKey == "" && req.CoverURL != nil && strings.HasPrefix(*req.CoverURL, "uploads/") {
-		coverKey = *req.CoverURL
+	// Poster/cover artwork comes from the creator's own upload
+	// only (kind=poster): cover_object_key, or cover_url carrying
+	// the key/display URL. External or dead artwork URLs are
+	// rejected. The object key is stored in both cover_url (the
+	// canonical image value) and cover_object_key.
+	coverRef := strings.TrimSpace(req.CoverObjectKey)
+	if coverRef == "" && req.CoverURL != nil {
+		coverRef = strings.TrimSpace(*req.CoverURL)
 	}
-	if coverKey != "" {
-		verified, err := h.verifiedUpload(r, creatorID, coverKey, upload.KindPoster)
+	if coverRef != "" {
+		if h.Uploads == nil {
+			return in, &upload.ValidationError{Code: "STORAGE_NOT_CONFIGURED",
+				Message: "uploads are not configured yet — storage credentials are missing"}
+		}
+		verified, err := h.Uploads.VerifyImageRef(r.Context(), creatorID, coverRef)
 		if err != nil {
 			return in, err
 		}
 		in.CoverObjectKey = &verified.ObjectKey
-		if verified.PublicURL != "" {
-			in.CoverURL = &verified.PublicURL
-		}
-	} else if req.CoverURL != nil && *req.CoverURL != "" {
-		if !strings.HasPrefix(*req.CoverURL, "https://") && !strings.HasPrefix(*req.CoverURL, "http://") {
-			return in, &upload.ValidationError{Code: "INVALID_COVER_URL",
-				Message: "cover_url must be an http(s) URL or an uploaded poster key"}
-		}
-		in.CoverURL = req.CoverURL
+		in.CoverURL = &verified.ObjectKey
 	}
 	return in, nil
 }

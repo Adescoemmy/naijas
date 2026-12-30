@@ -9,12 +9,32 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"naija-stream-auth/internal/storage"
 )
 
 var ErrNotFound = errors.New("event: not found")
 
 type Repository struct {
 	pool *pgxpool.Pool
+	// Storage resolves poster/host-avatar object keys into display
+	// URLs. Nil-safe filtering still applies. Wired in main.go.
+	Storage *storage.Client
+}
+
+func (r *Repository) imageURL(stored *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImageURL(stored)
+	}
+	return r.Storage.ResolveImageURL(stored)
+}
+
+// resolveImages turns the stored poster/avatar values on a scanned
+// event into display URLs (poster_url holds an upload key).
+func (r *Repository) resolveImages(e *Event) {
+	e.PosterURL = r.imageURL(e.PosterURL)
+	e.HostAvatar = r.imageURL(e.HostAvatar)
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
@@ -26,7 +46,7 @@ const eventColumns = `
 	trailer_url, status, starts_at, ends_at, replay_expires_at, allow_gifts,
 	is_featured, waitlist_count, created_at, updated_at`
 
-func scanEvent(row pgx.Row) (*Event, error) {
+func (r *Repository) scanEvent(row pgx.Row) (*Event, error) {
 	var e Event
 	err := row.Scan(
 		&e.ID, &e.CreatorID, &e.Slug, &e.Title, &e.Description, &e.Category, &e.Venue, &e.PosterURL,
@@ -35,6 +55,9 @@ func scanEvent(row pgx.Row) (*Event, error) {
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	if err == nil {
+		r.resolveImages(&e)
 	}
 	return &e, err
 }
@@ -58,7 +81,7 @@ func (r *Repository) ListUpcoming(ctx context.Context, limit int) ([]Event, erro
 
 	events := []Event{}
 	for rows.Next() {
-		e, err := scanEventWithHost(rows)
+		e, err := r.scanEventWithHost(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -70,13 +93,13 @@ func (r *Repository) ListUpcoming(ctx context.Context, limit int) ([]Event, erro
 // FindBySlug fetches one event by its public slug.
 func (r *Repository) FindBySlug(ctx context.Context, slug string) (*Event, error) {
 	query := `SELECT ` + eventColumns + ` FROM events WHERE slug = $1`
-	return scanEvent(r.pool.QueryRow(ctx, query, slug))
+	return r.scanEvent(r.pool.QueryRow(ctx, query, slug))
 }
 
 // FindByID fetches one event by primary key.
 func (r *Repository) FindByID(ctx context.Context, id uuid.UUID) (*Event, error) {
 	query := `SELECT ` + eventColumns + ` FROM events WHERE id = $1`
-	return scanEvent(r.pool.QueryRow(ctx, query, id))
+	return r.scanEvent(r.pool.QueryRow(ctx, query, id))
 }
 
 // Create inserts a new event owned by the given creator. Starts life as 'draft'.
@@ -85,7 +108,7 @@ func (r *Repository) Create(ctx context.Context, creatorID uuid.UUID, slug, titl
 		INSERT INTO events (creator_id, slug, title, description, category, venue, status, starts_at)
 		VALUES ($1, $2, $3, $4, $5, $6, 'draft', now())
 		RETURNING ` + eventColumns
-	return scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue))
+	return r.scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue))
 }
 
 // ListTiersForEvent returns the ticket tiers for one event, cheapest/first sort_order first.
@@ -168,7 +191,7 @@ func (r *Repository) ListForUser(ctx context.Context, userID uuid.UUID) ([]Event
 
 	events := []Event{}
 	for rows.Next() {
-		e, err := scanEvent(rows)
+		e, err := r.scanEvent(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +269,7 @@ const eventColumnsPrefixed = `
 	e.trailer_url, e.status, e.starts_at, e.ends_at, e.replay_expires_at, e.allow_gifts,
 	e.is_featured, e.waitlist_count, e.created_at, e.updated_at`
 
-func scanEventWithHost(row pgx.Row) (*Event, error) {
+func (r *Repository) scanEventWithHost(row pgx.Row) (*Event, error) {
 	var e Event
 	err := row.Scan(
 		&e.ID, &e.CreatorID, &e.Slug, &e.Title, &e.Description, &e.Category, &e.Venue, &e.PosterURL,
@@ -257,6 +280,9 @@ func scanEventWithHost(row pgx.Row) (*Event, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	if err == nil {
+		r.resolveImages(&e)
+	}
 	return &e, err
 }
 
@@ -266,6 +292,7 @@ func (r *Repository) HostFor(ctx context.Context, e *Event) {
 		SELECT COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url
 		FROM users u LEFT JOIN creator_profiles cp ON cp.user_id = u.id
 		WHERE u.id = $1`, e.CreatorID).Scan(&e.HostName, &e.HostHandle, &e.HostAvatar)
+	e.HostAvatar = r.imageURL(e.HostAvatar)
 }
 
 // DetailExtras is the per-caller/event detail add-ons: the event's room
@@ -333,6 +360,7 @@ func (r *Repository) ListReplays(ctx context.Context, limit int) ([]ReplayView, 
 		); err != nil {
 			return nil, err
 		}
+		r.resolveImages(&e)
 		replays = append(replays, ReplayView{EventSummary: e.ToSummary(), RoomID: roomID, ReplayExpiresAt: e.ReplayExpiresAt})
 	}
 	return replays, rows.Err()
@@ -353,7 +381,7 @@ func (r *Repository) ListAll(ctx context.Context, limit int) ([]Event, error) {
 	defer rows.Close()
 	events := []Event{}
 	for rows.Next() {
-		e, err := scanEventWithHost(rows)
+		e, err := r.scanEventWithHost(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -373,7 +401,7 @@ func (r *Repository) ListByCreator(ctx context.Context, creatorID uuid.UUID, lim
 	defer rows.Close()
 	events := []Event{}
 	for rows.Next() {
-		e, err := scanEvent(rows)
+		e, err := r.scanEvent(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -385,7 +413,7 @@ func (r *Repository) ListByCreator(ctx context.Context, creatorID uuid.UUID, lim
 // UpcomingForCreator is the creator's next scheduled/live event, if any
 // (artist page). ErrNotFound when there is none.
 func (r *Repository) UpcomingForCreator(ctx context.Context, creatorID uuid.UUID) (*Event, error) {
-	return scanEventWithHost(r.pool.QueryRow(ctx, `
+	return r.scanEventWithHost(r.pool.QueryRow(ctx, `
 		SELECT `+eventColumnsPrefixed+`,
 			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url
 		FROM events e
@@ -407,7 +435,7 @@ func (r *Repository) CreateFull(ctx context.Context, creatorID uuid.UUID, slug, 
 			poster_url, trailer_url, status, starts_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()))
 		RETURNING ` + eventColumns
-	return scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue, posterURL, trailerURL, status, startsAt))
+	return r.scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue, posterURL, trailerURL, status, startsAt))
 }
 
 // EventPatch carries the optional studio edits; nil means "leave as is".
@@ -428,7 +456,7 @@ type EventPatch struct {
 // UpdateOwned applies a patch to the creator's own event. ErrNotFound when
 // the event does not exist or belongs to someone else.
 func (r *Repository) UpdateOwned(ctx context.Context, creatorID, eventID uuid.UUID, p EventPatch) (*Event, error) {
-	e, err := scanEvent(r.pool.QueryRow(ctx, `
+	e, err := r.scanEvent(r.pool.QueryRow(ctx, `
 		UPDATE events SET
 			title = COALESCE($3, title),
 			description = COALESCE($4, description),

@@ -57,6 +57,14 @@ func IsMissingTable(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "42P01"
 }
 
+// IsCheckViolation reports Postgres 23514 — here, the pre-007
+// uploads.kind CHECK rejecting a new image kind. Presign treats it
+// like a missing table (stateless HEAD checks) until 007 runs.
+func IsCheckViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23514"
+}
+
 func (r *Repository) Create(ctx context.Context, rec Record) error {
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO uploads

@@ -12,6 +12,7 @@ import (
 
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/middleware"
+	"naija-stream-auth/internal/upload"
 )
 
 // This file is the HTTP layer for the music sections: track
@@ -600,12 +601,16 @@ func (h *Handler) MyPlaylists(w http.ResponseWriter, r *http.Request) {
 type updatePlaylistRequest struct {
 	Title       *string `json:"title"`
 	Description *string `json:"description"`
-	IsPublic    *bool   `json:"is_public"`
+	// CoverURL/CoverObjectKey: own uploaded cover image, as on
+	// create. Echoing the current cover URL is a no-op.
+	CoverURL       *string `json:"cover_url"`
+	CoverObjectKey *string `json:"cover_object_key"`
+	IsPublic       *bool   `json:"is_public"`
 }
 
 // UpdatePlaylist backs PATCH /playlists/{id} {title?, description?,
-// is_public?}: owner only, omitted fields unchanged. Returns the
-// updated playlist.
+// cover_url?/cover_object_key?, is_public?}: owner only, omitted
+// fields unchanged. Returns the updated playlist.
 func (h *Handler) UpdatePlaylist(w http.ResponseWriter, r *http.Request) {
 	playlistID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -629,8 +634,26 @@ func (h *Handler) UpdatePlaylist(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	coverRef := req.CoverURL
+	if req.CoverObjectKey != nil {
+		coverRef = req.CoverObjectKey
+	}
+	var cover *string
+	if coverRef != nil {
+		var current *string
+		if existing, err := h.Media.FindPlaylistByID(r.Context(), playlistID); err == nil &&
+			existing.UserID == userID {
+			current = existing.CoverURL
+		}
+		var err error
+		cover, err = h.playlistCoverField(r, userID, coverRef, current)
+		if err != nil {
+			upload.WriteError(w, err)
+			return
+		}
+	}
 	playlist, err := h.Media.UpdatePlaylist(r.Context(), userID, playlistID,
-		req.Title, req.Description, req.IsPublic)
+		req.Title, req.Description, cover, req.IsPublic)
 	if errors.Is(err, ErrNotFound) {
 		httputil.Error(w, http.StatusNotFound, "playlist not found")
 		return

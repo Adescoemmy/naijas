@@ -563,3 +563,59 @@ already existed in 001 — no new columns for those.
   new SQL is compile-checked only — run 006 in Supabase and
   smoke-test play → recently-played → trending, like → liked-songs,
   genre page, and seeking in a signed track.
+
+## Image URLs from uploads (2026-12-30)
+
+All API image fields now come from user file uploads; dead Stitch
+(`lh3…/aida-public/…`) URLs are filtered to null/omitted everywhere.
+
+- **Canonical storage**: `users.avatar_url/banner_url`,
+  `creator_profiles.banner_url`, `events.poster_url`,
+  `media_assets.cover_url` (+`cover_object_key`), `albums.cover_url`
+  (+`cover_object_key`), `playlists.cover_url` and
+  `gift_catalog.icon_url` store the upload **object key**, never a
+  public/signed URL. The one external value kept as-is is a Google
+  OAuth avatar (`lh3…/a/…`, server-set at sign-in).
+- **Resolution** (`internal/storage/image.go`, wired into every
+  repository in `main.go`): key → `STORAGE_PUBLIC_BASE` URL when set
+  (works without R2 credentials), else 24h signed GET, else field
+  omitted. Stored public/signed URLs from older code are re-resolved;
+  external https passes; bare keys, relative paths and dead aida
+  URLs never go out. Covers event poster/host avatar, creator
+  avatar/banner, discovery cards/detail/venues, media
+  cover/creator_avatar/artist avatar+banner/genre/playlist/history/
+  downloads/playback cover, liveroom host_avatar/poster/image/chat
+  avatar, forum avatars, studio profile/broadcasts/audience/blocked,
+  admin lists, guest event, gift catalog + `gift.sent` `icon_url`.
+  Bookmark/notification/subscription/stream responses carry no image
+  fields.
+- **Upload kinds**: `poster` (event/track/video artwork), `avatar`
+  (5 MiB), `banner` (10 MiB), `album_cover`, `playlist_cover`
+  (20 MiB), `gift_icon` (2 MiB, admin only) — jpeg/png/webp/gif, no
+  SVG. Aliases: `cover/artwork/thumbnail/event_poster`,
+  `profile_picture`, `cover_photo`, etc. Run
+  `migrations/007_image_urls.sql` (kind CHECK + dead-URL cleanup);
+  before it runs, new-kind presigns degrade to stateless HEAD checks.
+- **Endpoints**: creator `POST /creator/uploads/{presign,confirm}` +
+  `DELETE /creator/uploads` (unchanged); any signed-in user
+  `POST /uploads/{presign,confirm}` + `DELETE /uploads` (image kinds
+  only — avatar/banner/playlist cover); admin
+  `POST /admin/uploads/{presign,confirm}` (gift icons),
+  `GET /admin/gifts`, `POST /admin/gifts`,
+  `PUT|PATCH /admin/gifts/{code}`. Confirm returns `object_key` +
+  `image_url` preview; attach with the key.
+- **Attach**: `PATCH /me` (`avatar_url`/`avatar_object_key`,
+  `banner_url`/`banner_object_key`), `PATCH /creator/profile`
+  (same), `POST|PATCH /creator/events` (`poster_url`/
+  `poster_object_key`), `POST /creator/content` + `POST
+  /creator/albums` (`cover_url`/`cover_object_key`),
+  `POST|PATCH /playlists` (`cover_url`/`cover_object_key`),
+  admin gift upsert (`icon_url`/`icon_object_key`). Only the
+  caller's own HEAD-verified upload is accepted; external/dead URLs
+  are rejected (`400 INVALID_IMAGE`), echoing the current display
+  URL is a no-op, `""` clears. Gift `icon_url` is omitted when no
+  icon is uploaded (column stays NOT NULL with `''`) so the frontend
+  bundled-artwork fallback applies.
+- **Env**: no new vars. `STORAGE_PUBLIC_BASE` now covers all images;
+  `STORAGE_MAX_POSTER_BYTES` caps image kinds as documented in
+  `.env.example`.

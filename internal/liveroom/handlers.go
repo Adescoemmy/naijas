@@ -3,6 +3,7 @@ package liveroom
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -88,6 +89,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 
 	if eventID != nil {
 		if msg, err := h.Rooms.ValidateEventForCreator(r.Context(), creatorID, *eventID); err != nil {
+			log.Printf("liveroom: create room: validate event creator=%s event=%s: %v", creatorID, *eventID, err)
 			httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 			return
 		} else if msg != "" {
@@ -98,6 +100,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 
 	room, err := h.Rooms.Create(r.Context(), creatorID, eventID, req.Title, req.Category, req.Audience)
 	if err != nil {
+		log.Printf("liveroom: create room (go-live setup) creator=%s title=%q audience=%s: %v", creatorID, req.Title, req.Audience, err)
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
@@ -118,7 +121,9 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		resp.PlaybackSigningConfigured = h.PlaybackSigningConfigured
 		// Persist the HLS URL now; status stays 'offline' until the
 		// encoder connects and the auth webhook marks it live.
-		_ = h.Rooms.SetPlaybackURL(r.Context(), room.ID, resp.PlaybackHLSURL)
+		if err := h.Rooms.SetPlaybackURL(r.Context(), room.ID, resp.PlaybackHLSURL); err != nil {
+			log.Printf("liveroom: create room: store playback URL room=%s: %v", room.ID, err)
+		}
 		room.PlaybackHLSURL = &resp.PlaybackHLSURL
 		// Mint a fresh creator stream key for this broadcast. Only
 		// its hash is stored; the raw key is returned once, inside
@@ -128,6 +133,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 			keyErr = h.StreamKeys.SetStreamKeyHash(r.Context(), creatorID, security.HashToken(rawKey))
 		}
 		if keyErr != nil || h.StreamKeys == nil {
+			log.Printf("liveroom: create room: mint stream key room=%s creator=%s streamKeysConfigured=%v: %v", room.ID, creatorID, h.StreamKeys != nil, keyErr)
 			resp.MediaMTXError = "could not generate a stream key; rotate your stream key and try again"
 		} else {
 			resp.StreamKey = h.MediaMTX.OBSStreamKey(room.ID, creatorID, rawKey)
@@ -143,6 +149,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		resp.CloudflareConfigured = true
 		input, cfErr := h.Cloudflare.CreateLiveInput(r.Context(), req.Title)
 		if cfErr != nil {
+			log.Printf("liveroom: create room: cloudflare live input room=%s: %v", room.ID, cfErr)
 			// The room exists either way — surface the provider problem
 			// instead of failing setup and orphaning the room silently.
 			resp.CloudflareError = "could not create the streaming input; you can still go live with your own playback URL"
@@ -155,7 +162,9 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 			// it (signed) once the room is live; status stays 'offline'
 			// until GoLive.
 			if input.PlaybackHLS != "" {
-				_ = h.Rooms.SetPlaybackURL(r.Context(), room.ID, input.PlaybackHLS)
+				if err := h.Rooms.SetPlaybackURL(r.Context(), room.ID, input.PlaybackHLS); err != nil {
+					log.Printf("liveroom: create room: store cloudflare playback URL room=%s: %v", room.ID, err)
+				}
 				room.PlaybackHLSURL = &input.PlaybackHLS
 			}
 		}
@@ -227,7 +236,12 @@ func (h *Handler) GoLive(w http.ResponseWriter, r *http.Request) {
 	if h.MediaMTX.Configured() && req.PlaybackHLSURL == "" {
 		room, err := h.Rooms.FindByID(r.Context(), roomID)
 		if err != nil {
-			httputil.Error(w, http.StatusNotFound, "room not found")
+			log.Printf("liveroom: go live: load room=%s: %v", roomID, err)
+			if errors.Is(err, ErrNotFound) {
+				httputil.Error(w, http.StatusNotFound, "room not found")
+			} else {
+				httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+			}
 			return
 		}
 		if room.Status == StatusLive {
@@ -241,7 +255,9 @@ func (h *Handler) GoLive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hlsURL := h.MediaMTX.HLSURL(roomID)
-		_ = h.Rooms.SetPlaybackURL(r.Context(), roomID, hlsURL)
+		if err := h.Rooms.SetPlaybackURL(r.Context(), roomID, hlsURL); err != nil {
+			log.Printf("liveroom: go live: store playback URL room=%s: %v", roomID, err)
+		}
 		httputil.JSON(w, http.StatusAccepted, map[string]interface{}{
 			"message":       "waiting for encoder: start OBS or browser publishing and the room will go live",
 			"status":        StatusOffline,
@@ -260,6 +276,7 @@ func (h *Handler) GoLive(w http.ResponseWriter, r *http.Request) {
 		playbackURL = h.MediaMTX.HLSURL(roomID)
 	}
 	if err := h.Rooms.GoLive(r.Context(), roomID, playbackURL); err != nil {
+		log.Printf("liveroom: go live room=%s mediamtxConfigured=%v playbackURLSet=%v: %v", roomID, h.MediaMTX.Configured(), playbackURL != "", err)
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
@@ -279,13 +296,16 @@ func (h *Handler) End(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.Rooms.End(r.Context(), roomID); err != nil {
+		log.Printf("liveroom: end room=%s: %v", roomID, err)
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
 	// If OBS is still pushing, disconnect it so the recording
 	// finalizes and the path stops. Best-effort via the control API.
 	if h.MediaMTX.APIConfigured() {
-		_, _ = h.MediaMTX.KickPublisher(r.Context(), roomID)
+		if _, err := h.MediaMTX.KickPublisher(r.Context(), roomID); err != nil {
+			log.Printf("liveroom: end room=%s: kick publisher (best-effort): %v", roomID, err)
+		}
 	}
 	// Tell everyone still watching (and the creator's studio) right away
 	// instead of leaving them staring at a frozen player.
@@ -332,7 +352,11 @@ func (h *Handler) DeleteComment(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) checkOwnership(r *http.Request, roomID uuid.UUID) (status int, msg string, err error) {
 	room, findErr := h.Rooms.FindByID(r.Context(), roomID)
 	if findErr != nil {
-		return http.StatusNotFound, "room not found", findErr
+		log.Printf("liveroom: load room=%s for ownership check: %v", roomID, findErr)
+		if errors.Is(findErr, ErrNotFound) {
+			return http.StatusNotFound, "room not found", findErr
+		}
+		return http.StatusInternalServerError, "something went wrong, please try again", findErr
 	}
 	callerID, _ := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
 	if room.CreatorID != callerID {

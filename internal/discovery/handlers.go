@@ -114,6 +114,40 @@ func (h *Handler) CreatorDetail(w http.ResponseWriter, r *http.Request) {
 	httputil.JSON(w, http.StatusOK, c)
 }
 
+// Venues backs GET /venues: distinct public-event venues with real
+// counts (creator directory "Iconic Stages & Venues" shelf). Empty
+// array until an event names a venue — no sample stages.
+func (h *Handler) Venues(w http.ResponseWriter, r *http.Request) {
+	venues, err := h.Discovery.ListVenues(r.Context(), 12)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	if venues == nil {
+		venues = []VenueSummary{}
+	}
+	httputil.JSON(w, http.StatusOK, venues)
+}
+
+// CreatorPosts backs GET /creators/{handle}/posts: the creator's
+// forum posts for the Posts & Blog tab (also embedded as posts[] in
+// the profile payload). Empty array when they have not posted.
+func (h *Handler) CreatorPosts(w http.ResponseWriter, r *http.Request) {
+	posts, err := h.Discovery.CreatorPostsByHandle(r.Context(), chi.URLParam(r, "handle"))
+	if errors.Is(err, ErrNotFound) {
+		httputil.Error(w, http.StatusNotFound, "creator not found")
+		return
+	}
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	if posts == nil {
+		posts = []CreatorPost{}
+	}
+	httputil.JSON(w, http.StatusOK, posts)
+}
+
 type landingResponse struct {
 	UpcomingEvents   []event.EventSummary `json:"upcoming_events"`
 	FeaturedCreators []CreatorSummary     `json:"featured_creators"`

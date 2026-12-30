@@ -33,7 +33,7 @@ const chatColumns = `
 	m.message_type, m.body, m.is_pinned, COALESCE(m.super_chat_coins, 0),
 	m.created_at`
 
-func scanChatMessage(row pgx.Row) (*ChatMessage, error) {
+func (r *Repository) scanChatMessage(row pgx.Row) (*ChatMessage, error) {
 	var msg ChatMessage
 	err := row.Scan(
 		&msg.ID, &msg.RoomID, &msg.UserID,
@@ -43,6 +43,9 @@ func scanChatMessage(row pgx.Row) (*ChatMessage, error) {
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	if err == nil {
+		msg.AvatarURL = r.imageURL(msg.AvatarURL)
 	}
 	return &msg, err
 }
@@ -59,7 +62,7 @@ func (r *Repository) InsertChatMessage(ctx context.Context, roomID, userID uuid.
 		SELECT ` + chatColumns + `
 		FROM inserted m
 		LEFT JOIN users u ON u.id = m.user_id`
-	return scanChatMessage(r.pool.QueryRow(ctx, query, roomID, userID, body))
+	return r.scanChatMessage(r.pool.QueryRow(ctx, query, roomID, userID, body))
 }
 
 // ListChatMessages returns a room's visible (not soft-deleted) messages.
@@ -89,7 +92,7 @@ func (r *Repository) ListChatMessages(ctx context.Context, roomID uuid.UUID, top
 
 	messages := []ChatMessage{}
 	for rows.Next() {
-		msg, err := scanChatMessage(rows)
+		msg, err := r.scanChatMessage(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -161,7 +164,7 @@ func (r *Repository) findChatMessage(ctx context.Context, messageID uuid.UUID) (
 		FROM live_chat_messages m
 		LEFT JOIN users u ON u.id = m.user_id
 		WHERE m.id = $1`
-	return scanChatMessage(r.pool.QueryRow(ctx, query, messageID))
+	return r.scanChatMessage(r.pool.QueryRow(ctx, query, messageID))
 }
 
 // AllowComments reads live_rooms.allow_comments on its own rather than

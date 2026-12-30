@@ -15,6 +15,10 @@ import (
 // these are display fields, not authz inputs.
 func (r *Repository) PublicViewFor(ctx context.Context, u *User) PublicView {
 	view := u.ToPublicView()
+	// Resolve with storage too: ToPublicView alone cannot turn an
+	// upload key into a display URL (OAuth-created users reach here
+	// without a repository scan).
+	view.AvatarURL = r.imageURL(u.AvatarURL)
 	if r == nil || r.pool == nil || u == nil {
 		return view
 	}
@@ -53,7 +57,7 @@ func (r *Repository) PublicViewFor(ctx context.Context, u *User) PublicView {
 		view.WalletBalance = *balance
 	}
 	view.Bio = bio
-	view.BannerURL = banner
+	view.BannerURL = r.imageURL(banner)
 	view.Location = location
 	view.TwoFAEnabled = twoFA
 	if len(prefsRaw) > 0 {
@@ -100,6 +104,7 @@ func (r *Repository) PublicViewsFor(ctx context.Context, users []User) map[uuid.
 			continue
 		}
 		view := u.ToPublicView()
+		view.AvatarURL = r.imageURL(u.AvatarURL)
 		if kyc != nil && *kyc != "" {
 			view.KycStatus = *kyc
 		}

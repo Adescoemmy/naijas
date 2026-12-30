@@ -69,38 +69,27 @@ func (r *Repository) scanAsset(row pgx.Row, extra ...interface{}) (*Asset, error
 		a.ObjectKey = a.HLSMasterURL
 	}
 	a.CoverURL = r.resolveCoverURL(a.CoverURL, a.CoverObjectKey)
+	a.CreatorAvatar = r.imageURL(a.CreatorAvatar)
 	return &a, nil
 }
 
-// resolveCoverURL turns a stored poster reference into a displayable
-// URL: an already-absolute cover_url passes through, an object key
-// becomes the public-base URL when configured, else a 24h signed GET
-// (covers are artwork, not paid media, so a day-long URL is fine and
-// keeps catalog pages from re-signing on every render).
+// resolveCoverURL turns a stored cover reference into a displayable
+// URL via the shared image resolver (storage.ResolveImage): the
+// cover_object_key wins, a key stored in cover_url resolves the same
+// way, public base first, else a 24h signed GET, else nil. Dead
+// Stitch URLs and bare keys never go out; a stored external URL
+// (legacy rows) passes through.
 func (r *Repository) resolveCoverURL(coverURL, coverObjectKey *string) *string {
-	key := ""
-	if coverObjectKey != nil {
-		key = *coverObjectKey
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImage(coverURL, coverObjectKey)
 	}
-	if key == "" && coverURL != nil && strings.HasPrefix(*coverURL, "uploads/") {
-		key = *coverURL
-	}
-	if key == "" {
-		return coverURL
-	}
-	if r.Storage == nil || !r.Storage.Configured() {
-		if coverURL != nil && strings.HasPrefix(*coverURL, "http") {
-			return coverURL
-		}
-		return nil // a bare key is not displayable; empty beats broken
-	}
-	if public := r.Storage.PublicURL(key); public != "" {
-		return &public
-	}
-	if signed, err := r.Storage.PresignGet(key, 24*time.Hour); err == nil {
-		return &signed
-	}
-	return coverURL
+	return r.Storage.ResolveImage(coverURL, coverObjectKey)
+}
+
+// imageURL resolves a stored avatar/banner value for a response.
+func (r *Repository) imageURL(stored *string) *string {
+	return r.resolveCoverURL(stored, nil)
 }
 
 // queryAssets runs an assetColumns/assetFrom query and always returns a
@@ -178,13 +167,19 @@ func (r *Repository) FindAlbumWithTracks(ctx context.Context, albumID uuid.UUID)
 
 // ---------- Playlists ----------
 
-func (r *Repository) CreatePlaylist(ctx context.Context, userID uuid.UUID, title string, description *string, isPublic bool) (*Playlist, error) {
+// CreatePlaylist inserts a playlist; coverURL is the verified
+// upload object key (or nil) — playlists.cover_url stores the key
+// like every other image column.
+func (r *Repository) CreatePlaylist(ctx context.Context, userID uuid.UUID, title string, description, coverURL *string, isPublic bool) (*Playlist, error) {
 	query := `
-		INSERT INTO playlists (user_id, title, description, is_public)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO playlists (user_id, title, description, cover_url, is_public)
+		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id, user_id, title, description, cover_url, is_public, created_at, updated_at`
 	var p Playlist
-	err := r.pool.QueryRow(ctx, query, userID, title, description, isPublic).Scan(&p.ID, &p.UserID, &p.Title, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt)
+	err := r.pool.QueryRow(ctx, query, userID, title, description, coverURL, isPublic).Scan(&p.ID, &p.UserID, &p.Title, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt)
+	if err == nil {
+		p.CoverURL = r.resolveCoverURL(p.CoverURL, nil)
+	}
 	return &p, err
 }
 
@@ -194,6 +189,9 @@ func (r *Repository) FindPlaylistByID(ctx context.Context, id uuid.UUID) (*Playl
 		Scan(&p.ID, &p.UserID, &p.Title, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	if err == nil {
+		p.CoverURL = r.resolveCoverURL(p.CoverURL, nil)
 	}
 	return &p, err
 }
@@ -327,6 +325,7 @@ func (r *Repository) ListOwnPlaylists(ctx context.Context, userID uuid.UUID, lim
 		if err := rows.Scan(&p.ID, &p.UserID, &p.Title, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
+		p.CoverURL = r.resolveCoverURL(p.CoverURL, nil)
 		playlists = append(playlists, p)
 	}
 	return playlists, rows.Err()

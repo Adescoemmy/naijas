@@ -15,6 +15,7 @@ import (
 
 	"naija-stream-auth/internal/creator"
 	"naija-stream-auth/internal/event"
+	"naija-stream-auth/internal/gift"
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/liveroom"
 	"naija-stream-auth/internal/mailer"
@@ -26,6 +27,7 @@ import (
 	"naija-stream-auth/internal/security"
 	"naija-stream-auth/internal/subscription"
 	"naija-stream-auth/internal/token"
+	"naija-stream-auth/internal/upload"
 	"naija-stream-auth/internal/user"
 	"naija-stream-auth/internal/ws"
 )
@@ -79,6 +81,10 @@ type Handler struct {
 	Events        *event.Repository
 	Media         *media.Repository
 	Subscriptions *subscription.Repository
+	// Gifts + Uploads back the admin gift catalog (list/upsert) and
+	// gift-icon uploads. Optional until main.go wires them.
+	Gifts   *gift.Repository
+	Uploads *upload.Service
 }
 
 type adminLoginRequest struct {
@@ -191,6 +197,11 @@ type overviewResponse struct {
 	TotalUsers            int `json:"total_users"`
 	PendingCreatorReviews int `json:"pending_creator_reviews"`
 	OpenModerationReports int `json:"open_moderation_reports"`
+	// EngagementSeries is daily new-user signups for the last 30 days
+	// (Africa/Lagos dates, oldest first, zeros included) — real counts
+	// for the dashboard's Engagement overview chart, labelled as new
+	// users in the frontend. Never sample/interpolated data.
+	EngagementSeries []user.DailyCount `json:"engagement_series"`
 }
 
 func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
@@ -210,10 +221,16 @@ func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
+	series, err := h.Users.DailySignups(ctx, 30)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
 	httputil.JSON(w, http.StatusOK, overviewResponse{
 		TotalUsers:            totalUsers,
 		PendingCreatorReviews: len(pending),
 		OpenModerationReports: len(reports),
+		EngagementSeries:      series,
 	})
 }
 

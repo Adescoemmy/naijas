@@ -51,6 +51,14 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 		r.Get("/music", h.ListMusic)
 		r.Get("/videos", h.ListVideos)
 		r.Get("/subscriptions", h.ListSubscriptions)
+		// Gift catalog + icon uploads: reads for moderators, writes
+		// and uploads finance/super only (catalog pricing is money).
+		r.Get("/gifts", h.ListGifts)
+		r.With(financeOrSuper).Post("/gifts", h.UpsertGift)
+		r.With(financeOrSuper).Put("/gifts/{code}", h.UpsertGift)
+		r.With(financeOrSuper).Patch("/gifts/{code}", h.UpsertGift)
+		r.With(financeOrSuper).Post("/uploads/presign", h.PresignGiftUpload)
+		r.With(financeOrSuper).Post("/uploads/confirm", h.ConfirmGiftUpload)
 		r.Get("/moderation", h.ListModeration)
 		r.With(moderatorPlus).Post("/moderation/{id}/resolve", h.ResolveModeration)
 		r.Get("/transactions/export", h.ExportTransactions)

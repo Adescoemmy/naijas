@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"naija-stream-auth/internal/storage"
 )
 
 // Topic values match the CHECK constraint on forum_posts.topic.
@@ -55,6 +57,17 @@ type Reply struct {
 
 type Repository struct {
 	pool *pgxpool.Pool
+	// Storage resolves image object keys into display URLs.
+	// Nil-safe filtering still applies. Wired in main.go.
+	Storage *storage.Client
+}
+
+func (r *Repository) imageURL(stored *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImageURL(stored)
+	}
+	return r.Storage.ResolveImageURL(stored)
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
@@ -80,11 +93,14 @@ const postColumnsLegacy = `
 	0, false,
 	p.created_at`
 
-func scanPost(rows pgx.Rows) (Post, error) {
+func (r *Repository) scanPost(rows pgx.Rows) (Post, error) {
 	var p Post
 	err := rows.Scan(&p.ID, &p.AuthorID, &p.AuthorName, &p.AuthorHandle, &p.AvatarURL,
 		&p.Topic, &p.Body, &p.IsPinned, &p.ShareCount, &p.ReplyCount,
 		&p.ReactionCount, &p.Reacted, &p.CreatedAt)
+	if err == nil {
+		p.AvatarURL = r.imageURL(p.AvatarURL)
+	}
 	return p, err
 }
 
@@ -101,7 +117,7 @@ func (r *Repository) queryPosts(ctx context.Context, query string, args ...inter
 	defer rows.Close()
 	posts := []Post{}
 	for rows.Next() {
-		p, err := scanPost(rows)
+		p, err := r.scanPost(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -188,6 +204,7 @@ func (r *Repository) ListReplies(ctx context.Context, postID uuid.UUID) ([]Reply
 			&rep.AuthorHandle, &rep.AvatarURL, &rep.Body, &rep.CreatedAt); err != nil {
 			return nil, err
 		}
+		rep.AvatarURL = r.imageURL(rep.AvatarURL)
 		replies = append(replies, rep)
 	}
 	return replies, rows.Err()
@@ -220,6 +237,7 @@ func (r *Repository) CreateReply(ctx context.Context, postID, userID uuid.UUID, 
 	}
 	_ = r.pool.QueryRow(ctx, `SELECT COALESCE(full_name, ''), COALESCE(handle, ''), avatar_url FROM users WHERE id = $1`, userID).
 		Scan(&rep.AuthorName, &rep.AuthorHandle, &rep.AvatarURL)
+	rep.AvatarURL = r.imageURL(rep.AvatarURL)
 	return &rep, nil
 }
 

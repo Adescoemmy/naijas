@@ -8,6 +8,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"naija-stream-auth/internal/storage"
 )
 
 var ErrNotFound = errors.New("discovery: not found")
@@ -47,11 +49,14 @@ type CreatorDetail struct {
 	Broadcasts []CreatorBroadcast    `json:"broadcasts"`
 	// LiveRooms is an alias of Broadcasts (same rooms, same order) for
 	// clients that name the section after the live_rooms table.
-	LiveRooms         []CreatorBroadcast    `json:"live_rooms"`
-	Tracks            []CreatorMediaSummary `json:"tracks"`
-	Albums            []CreatorAlbumSummary `json:"albums"`
-	Videos            []CreatorMediaSummary `json:"videos"`
-	SuggestedCreators []CreatorSummary      `json:"suggested_creators"`
+	LiveRooms []CreatorBroadcast    `json:"live_rooms"`
+	Tracks    []CreatorMediaSummary `json:"tracks"`
+	Albums    []CreatorAlbumSummary `json:"albums"`
+	Videos    []CreatorMediaSummary `json:"videos"`
+	// Posts is the creator's forum_posts (Posts & Blog tab); empty
+	// when they have not posted — never sample posts.
+	Posts             []CreatorPost    `json:"posts"`
+	SuggestedCreators []CreatorSummary `json:"suggested_creators"`
 }
 
 type ChartEntry struct {
@@ -76,6 +81,32 @@ type SearchResults struct {
 
 type Repository struct {
 	pool *pgxpool.Pool
+	// Storage resolves avatar/banner/poster/cover object keys into
+	// display URLs. Nil-safe filtering still applies. Wired in main.go.
+	Storage *storage.Client
+}
+
+func (r *Repository) imageURL(stored *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImageURL(stored)
+	}
+	return r.Storage.ResolveImageURL(stored)
+}
+
+// imageWithKey resolves a cover that may keep its upload key in a
+// separate column (media_assets/albums cover_object_key).
+func (r *Repository) imageWithKey(stored, objectKey *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImage(stored, objectKey)
+	}
+	return r.Storage.ResolveImage(stored, objectKey)
+}
+
+func (r *Repository) resolveCreator(c *CreatorSummary) {
+	c.AvatarURL = r.imageURL(c.AvatarURL)
+	c.BannerURL = r.imageURL(c.BannerURL)
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
@@ -104,6 +135,7 @@ func (r *Repository) ListCreators(ctx context.Context, limit int) ([]CreatorSumm
 		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive); err != nil {
 			return nil, err
 		}
+		r.resolveCreator(&c)
 		creators = append(creators, c)
 	}
 	return creators, rows.Err()
@@ -130,6 +162,7 @@ func (r *Repository) FindCreatorByHandle(ctx context.Context, handle string) (*C
 	if err != nil {
 		return nil, err
 	}
+	r.resolveCreator(&c.CreatorSummary)
 	c.ensureSections()
 	if err := r.loadCreatorSections(ctx, &c); err != nil {
 		return nil, err
@@ -324,6 +357,7 @@ func (r *Repository) Search(ctx context.Context, q string) (*SearchResults, erro
 			creatorRows.Close()
 			return nil, err
 		}
+		r.resolveCreator(&c)
 		results.Creators = append(results.Creators, c)
 	}
 	creatorRows.Close()
@@ -406,6 +440,7 @@ func (r *Repository) ListFollowing(ctx context.Context, followerID uuid.UUID) ([
 		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive); err != nil {
 			return nil, err
 		}
+		r.resolveCreator(&c)
 		creators = append(creators, c)
 	}
 	return creators, rows.Err()

@@ -8,6 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"naija-stream-auth/internal/storage"
 )
 
 var (
@@ -18,6 +20,20 @@ var (
 
 type Repository struct {
 	pool *pgxpool.Pool
+	// Storage resolves avatar/banner object keys into display URLs
+	// (public base, else signed GET). Nil-safe: dead/bare values are
+	// still filtered, external URLs (Google avatar) still pass.
+	// Wired in main.go.
+	Storage *storage.Client
+}
+
+// imageURL resolves a stored avatar/banner value for a response.
+func (r *Repository) imageURL(stored *string) *string {
+	if r == nil {
+		var client *storage.Client
+		return client.ResolveImageURL(stored)
+	}
+	return r.Storage.ResolveImageURL(stored)
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
@@ -42,6 +58,9 @@ func (r *Repository) scanRow(row pgx.Row) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Stored avatar is an upload key (or a Google URL); responses
+	// carry the resolved display URL, never the bare key.
+	u.AvatarURL = r.imageURL(u.AvatarURL)
 	return &u, nil
 }
 
@@ -172,6 +191,47 @@ func (r *Repository) CountAll(ctx context.Context) (int, error) {
 	return count, err
 }
 
+// DailyCount is one day of a daily-count series (admin overview chart).
+type DailyCount struct {
+	Date  string `json:"date"`
+	Value int    `json:"value"`
+}
+
+// DailySignups returns new-user counts per day for the last `days` days
+// (Africa/Lagos dates, oldest first, zero-count days included) — the
+// admin overview's engagement series. Real rows only; a quiet day is 0,
+// never interpolated.
+func (r *Repository) DailySignups(ctx context.Context, days int) ([]DailyCount, error) {
+	if days < 1 {
+		days = 1
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT to_char(day, 'YYYY-MM-DD'), COUNT(u.id)::int
+		FROM generate_series(
+			(now() AT TIME ZONE 'Africa/Lagos')::date - ($1::int - 1),
+			(now() AT TIME ZONE 'Africa/Lagos')::date,
+			interval '1 day'
+		) AS day
+		LEFT JOIN users u
+			ON (u.created_at AT TIME ZONE 'Africa/Lagos')::date = day::date
+		GROUP BY day
+		ORDER BY day`, days)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	series := []DailyCount{}
+	for rows.Next() {
+		var point DailyCount
+		if err := rows.Scan(&point.Date, &point.Value); err != nil {
+			return nil, err
+		}
+		series = append(series, point)
+	}
+	return series, rows.Err()
+}
+
 // ListPage returns a page of users for the admin console, newest first.
 func (r *Repository) ListPage(ctx context.Context, limit, offset int) ([]User, error) {
 	query := `SELECT ` + selectColumns + ` FROM users ORDER BY created_at DESC LIMIT $1 OFFSET $2`
@@ -191,6 +251,7 @@ func (r *Repository) ListPage(ctx context.Context, limit, offset int) ([]User, e
 		); err != nil {
 			return nil, err
 		}
+		u.AvatarURL = r.imageURL(u.AvatarURL)
 		users = append(users, u)
 	}
 	return users, rows.Err()

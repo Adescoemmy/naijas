@@ -43,7 +43,11 @@ type Verified struct {
 	Kind        string
 	ContentType string
 	SizeBytes   int64
-	PublicURL   string // posters/covers only; "" without a public base
+	PublicURL   string // image kinds only; "" without a public base
+	// DisplayURL is what a response may show for an image upload:
+	// the public URL when configured, else a signed GET. Attach
+	// flows store ObjectKey, never this — it can expire.
+	DisplayURL string
 }
 
 // OwnsKey reports whether objectKey sits under the creator's upload
@@ -104,17 +108,22 @@ func (s *Service) Verify(ctx context.Context, creatorID uuid.UUID, objectKey, wa
 			return nil, &ValidationError{Code: "UPLOAD_FAILED",
 				Message: "this upload failed verification; upload the file again"}
 		}
-		if wantKind != "" && rec.Kind != wantKind {
+		if wantKind != "" && rec.Kind != wantKind &&
+			!(IsImageKind(rec.Kind) && (wantKind == KindImage || IsImageKind(wantKind))) {
 			return nil, &ValidationError{Code: "KIND_MISMATCH",
 				Message: "uploaded file kind does not match the content being created"}
 		}
 		kind = rec.Kind
 		declaredType = rec.ContentType
 	}
-	if kind == "" {
-		// Stateless with no expected kind: infer from the extension so
-		// the right cap applies; HEAD type is checked against it below.
-		kind = kindForExtension(objectKey)
+	if kind == "" || kind == KindImage {
+		// Stateless (no uploads row): the key's kind segment names
+		// the kind presign minted it for, so its cap applies;
+		// fall back to the extension. HEAD type is checked below.
+		kind = kindFromKey(objectKey)
+		if kind == "" {
+			kind = kindForExtension(objectKey)
+		}
 		if kind == "" {
 			return nil, &ValidationError{Code: "INVALID_OBJECT_KEY",
 				Message: "cannot tell what kind of file this upload is"}
@@ -148,14 +157,39 @@ func (s *Service) Verify(ctx context.Context, creatorID uuid.UUID, objectKey, wa
 		ContentType: info.ContentType,
 		SizeBytes:   info.SizeBytes,
 	}
-	if kind == KindPoster {
+	if IsImageKind(kind) {
 		v.PublicURL = s.Storage.PublicURL(objectKey)
+		if display := s.Storage.ResolveImageURL(&objectKey); display != nil {
+			v.DisplayURL = *display
+		}
 	}
 	return v, nil
 }
 
+// kindFromKey reads the kind segment presign put in the key
+// (uploads/<owner>/<kind>/<file>); "" when it is not a known kind.
+func kindFromKey(objectKey string) string {
+	parts := strings.Split(objectKey, "/")
+	if len(parts) < 4 {
+		return ""
+	}
+	if kind, ok := NormalizeKind(parts[2]); ok && kind != "" {
+		return kind
+	}
+	return ""
+}
+
 func kindForExtension(objectKey string) string {
 	lower := strings.ToLower(objectKey)
+	// Image extensions map to poster (the generic image kind) so the
+	// answer does not depend on map iteration order.
+	for _, exts := range imageTypes {
+		for _, ext := range exts {
+			if strings.HasSuffix(lower, ext) {
+				return KindPoster
+			}
+		}
+	}
 	for kind, types := range allowedTypes {
 		for _, exts := range types {
 			for _, ext := range exts {

@@ -154,6 +154,20 @@ var preferenceKeys = map[string]bool{
 	"email_notifications":     true,
 	"push_notifications":      true,
 	"event_reminders":         true,
+	// Privacy Controls (profile settings): activity / badges / DMs.
+	"show_activity":         true,
+	"show_gift_badges":      true,
+	"allow_direct_messages": true,
+	// Notification Preferences (profile settings).
+	"new_release_notifications": true,
+	"wallet_receipts":           true,
+	"weekly_digest":             true,
+}
+
+// profileVisibilityValues is the one non-boolean preference: the
+// designed Profile Visibility select (public / followers / private).
+var profileVisibilityValues = map[string]bool{
+	"public": true, "followers": true, "private": true,
 }
 
 // UpdatePreferences merges boolean preference toggles into
@@ -165,6 +179,15 @@ func (h *Handler) UpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for key, value := range patch {
+		if key == "profile_visibility" {
+			visibility, isString := value.(string)
+			if !isString || !profileVisibilityValues[visibility] {
+				httputil.Error(w, http.StatusBadRequest,
+					`preference "profile_visibility" must be "public", "followers" or "private"`)
+				return
+			}
+			continue
+		}
 		if !preferenceKeys[key] {
 			httputil.Error(w, http.StatusBadRequest, fmt.Sprintf("unknown preference %q", key))
 			return
@@ -287,4 +310,72 @@ func (h *Handler) DeleteDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]bool{"deleted": deleted})
+}
+
+// ListBlockedUsers backs GET /me/blocked-users (bare array): the
+// caller's Blocked Accounts list on profile settings, for any
+// signed-in user — /creator/blocked-users stays the studio spelling.
+func (h *Handler) ListBlockedUsers(w http.ResponseWriter, r *http.Request) {
+	userID, ok := callerID(w, r)
+	if !ok {
+		return
+	}
+	blocked, err := h.Users.ListBlockedUsers(r.Context(), userID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	if blocked == nil {
+		blocked = []user.BlockedUser{}
+	}
+	httputil.JSON(w, http.StatusOK, blocked)
+}
+
+type blockUserRequest struct {
+	UserID string `json:"user_id"`
+}
+
+// BlockUser backs POST /me/blocked-users {user_id}.
+func (h *Handler) BlockUser(w http.ResponseWriter, r *http.Request) {
+	var req blockUserRequest
+	if err := httputil.Decode(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	blockedID, err := uuid.Parse(req.UserID)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "invalid user_id")
+		return
+	}
+	userID, ok := callerID(w, r)
+	if !ok {
+		return
+	}
+	if blockedID == userID {
+		httputil.Error(w, http.StatusBadRequest, "you cannot block yourself")
+		return
+	}
+	if err := h.Users.BlockUser(r.Context(), userID, blockedID); err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	httputil.Message(w, http.StatusOK, "user blocked")
+}
+
+// UnblockUser backs DELETE /me/blocked-users/{id}.
+func (h *Handler) UnblockUser(w http.ResponseWriter, r *http.Request) {
+	blockedID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	userID, ok := callerID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.Users.UnblockUser(r.Context(), userID, blockedID); err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	httputil.Message(w, http.StatusOK, "user unblocked")
 }

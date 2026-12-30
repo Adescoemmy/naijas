@@ -108,21 +108,24 @@ func TestParsePath(t *testing.T) {
 func TestViewerCountAndKick(t *testing.T) {
 	roomID := uuid.New()
 	var kicked []string
+	var apiPaths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, password, ok := r.BasicAuth()
 		if !ok || user != APIUser || password != "test-secret" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		apiPaths = append(apiPaths, r.URL.Path)
 		switch {
-		case strings.HasPrefix(r.URL.Path, "/v3/paths/get/"):
-			if !strings.HasSuffix(r.URL.Path, "/live/"+roomID.String()) {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
+		case r.URL.Path == "/v3/paths/list":
+			// Only the publishing room exists on MediaMTX; rooms with
+			// no publisher are simply absent (never a 404).
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"name": Path(roomID), "ready": true,
-				"readers": []map[string]string{{"type": "hlsSession"}, {"type": "hlsSession"}, {"type": "webRTCSession"}},
+				"itemCount": 1, "pageCount": 1,
+				"items": []map[string]interface{}{{
+					"name": Path(roomID), "ready": true,
+					"readers": []map[string]string{{"type": "hlsSession"}, {"type": "hlsSession"}, {"type": "webRTCSession"}},
+				}},
 			})
 		case strings.HasPrefix(r.URL.Path, "/v3/rtmpconns/list"):
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"items": []map[string]interface{}{
@@ -148,10 +151,21 @@ func TestViewerCountAndKick(t *testing.T) {
 	if err != nil || !ready || count != 3 {
 		t.Fatalf("ViewerCount = %d, %v, %v", count, ready, err)
 	}
-	// Unknown room: API 404 means not ready, not an error.
+	// Unknown room: absent from paths/list means not ready, not an
+	// error — and paths/get must never be called (MediaMTX logs
+	// "ERR [API] path not found" for every such poll).
 	count, ready, err = cfg.ViewerCount(context.Background(), uuid.New())
 	if err != nil || ready || count != 0 {
 		t.Fatalf("ViewerCount unknown = %d, %v, %v", count, ready, err)
+	}
+	states, err := cfg.ViewerCounts(context.Background(), []uuid.UUID{roomID, uuid.New()})
+	if err != nil || len(states) != 1 || states[roomID].Count != 3 || !states[roomID].Ready {
+		t.Fatalf("ViewerCounts = %v, %v", states, err)
+	}
+	for _, apiPath := range apiPaths {
+		if strings.HasPrefix(apiPath, "/v3/paths/get/") {
+			t.Fatalf("paths/get must not be called, saw %v", apiPaths)
+		}
 	}
 	n, err := cfg.KickPublisher(context.Background(), roomID)
 	if err != nil || n != 1 || len(kicked) != 1 || !strings.HasSuffix(kicked[0], "/kick/pub1") {

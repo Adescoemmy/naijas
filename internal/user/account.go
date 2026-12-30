@@ -148,3 +148,56 @@ func (r *Repository) ExportData(ctx context.Context, u *User) (*Export, error) {
 	}
 	return out, nil
 }
+
+// BlockedUser is one row of GET /me/blocked-users. It reuses the
+// creator_blocked_users table (creator_id = the blocking user): the
+// table is a plain user->user block list, and the profile-settings
+// Blocked Accounts section needs it for viewers too, not only
+// KYC-approved creators (who also have /creator/blocked-users).
+type BlockedUser struct {
+	UserID    uuid.UUID `json:"user_id"`
+	FullName  string    `json:"full_name"`
+	Handle    string    `json:"handle"`
+	AvatarURL *string   `json:"avatar_url,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ListBlockedUsers returns the caller's blocked accounts, newest first.
+func (r *Repository) ListBlockedUsers(ctx context.Context, userID uuid.UUID) ([]BlockedUser, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT b.blocked_id, COALESCE(u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url, b.created_at
+		FROM creator_blocked_users b
+		LEFT JOIN users u ON u.id = b.blocked_id
+		WHERE b.creator_id = $1
+		ORDER BY b.created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	blocked := []BlockedUser{}
+	for rows.Next() {
+		var b BlockedUser
+		if err := rows.Scan(&b.UserID, &b.FullName, &b.Handle, &b.AvatarURL, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		b.AvatarURL = r.imageURL(b.AvatarURL)
+		blocked = append(blocked, b)
+	}
+	return blocked, rows.Err()
+}
+
+// BlockUser adds blockedID to the caller's block list.
+func (r *Repository) BlockUser(ctx context.Context, userID, blockedID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO creator_blocked_users (creator_id, blocked_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		userID, blockedID)
+	return err
+}
+
+// UnblockUser removes blockedID from the caller's block list.
+func (r *Repository) UnblockUser(ctx context.Context, userID, blockedID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`DELETE FROM creator_blocked_users WHERE creator_id = $1 AND blocked_id = $2`,
+		userID, blockedID)
+	return err
+}

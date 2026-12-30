@@ -21,11 +21,24 @@ type Handler struct {
 	Service *Service
 	// PresignTTL is how long the PUT URL stays valid; zero means 15m.
 	PresignTTL time.Duration
+	// ImageOnly restricts presign to image kinds. The generic
+	// /uploads routes (any signed-in user: avatar, banner, playlist
+	// cover) set it — audio/video uploads stay creator-only.
+	ImageOnly bool
+	// AllowGiftIcon permits kind=gift_icon. Only the admin upload
+	// routes set it; gift icons are catalog artwork, not user media.
+	AllowGiftIcon bool
 }
 
 func (h *Handler) configured() bool {
 	return h != nil && h.Service.Configured()
 }
+
+// WriteError maps an upload validation failure onto HTTP. Exported
+// for the attach flows in other packages (event poster, profile
+// avatar/banner, playlist cover, admin gift icon) so every image
+// field answers with the same codes.
+func WriteError(w http.ResponseWriter, err error) { writeValidationError(w, err) }
 
 func writeValidationError(w http.ResponseWriter, err error) {
 	var ve *ValidationError
@@ -60,7 +73,8 @@ type presignRequest struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type"`
 	SizeBytes   int64  `json:"size_bytes"`
-	// Kind is audio|video|poster (music/track/cover aliases accepted).
+	// Kind is audio|video|poster|avatar|banner|album_cover|
+	// playlist_cover|gift_icon (music/track/cover aliases accepted).
 	// Optional: inferred from content_type when omitted, but when sent
 	// it must agree with the file — that is what stops a video file
 	// being published through the music tab and vice versa.
@@ -75,7 +89,7 @@ type presignResponse struct {
 	Kind         string            `json:"kind"`
 	ContentType  string            `json:"content_type"`
 	SizeBytes    int64             `json:"size_bytes"`
-	PublicURL    string            `json:"public_url,omitempty"` // posters only
+	PublicURL    string            `json:"public_url,omitempty"` // image kinds only
 	ExpiresAt    time.Time         `json:"expires_at"`
 	MaxSizeBytes int64             `json:"max_size_bytes"`
 }
@@ -99,6 +113,16 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 	kind, limit, err := h.Service.Limits.ValidateDeclared(req.Kind, req.Filename, contentType, req.SizeBytes)
 	if err != nil {
 		writeValidationError(w, err)
+		return
+	}
+	if h.ImageOnly && !IsImageKind(kind) {
+		httputil.ErrorCode(w, http.StatusForbidden, "IMAGE_UPLOADS_ONLY",
+			"this endpoint only accepts image uploads (avatar, banner, cover)")
+		return
+	}
+	if kind == KindGiftIcon && !h.AllowGiftIcon {
+		httputil.ErrorCode(w, http.StatusForbidden, "GIFT_ICON_ADMIN_ONLY",
+			"gift icons are uploaded from the admin console")
 		return
 	}
 	creatorID, ok := creatorIDFrom(w, r)
@@ -142,7 +166,11 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 			DeclaredSizeBytes: req.SizeBytes,
 			ExpiresAt:         expiresAt,
 		})
-		if err != nil && !IsMissingTable(err) {
+		// IsCheckViolation: migration 007 not run yet, so the old
+		// uploads.kind CHECK rejects the new image kinds. Degrade to
+		// stateless HEAD verification like a missing table rather
+		// than breaking avatar/banner uploads until it runs.
+		if err != nil && !IsMissingTable(err) && !IsCheckViolation(err) {
 			httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 			return
 		}
@@ -159,7 +187,7 @@ func (h *Handler) Presign(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:    expiresAt,
 		MaxSizeBytes: limit,
 	}
-	if kind == KindPoster {
+	if IsImageKind(kind) {
 		resp.PublicURL = h.Service.Storage.PublicURL(objectKey)
 	}
 	httputil.JSON(w, http.StatusOK, resp)
@@ -176,6 +204,10 @@ type confirmResponse struct {
 	SizeBytes   int64  `json:"size_bytes"`
 	Status      string `json:"status"`
 	PublicURL   string `json:"public_url,omitempty"`
+	// ImageURL is the displayable URL for an image upload (public
+	// base or signed GET) so the client can preview it before
+	// attaching. Attach with object_key, not this URL.
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 // Confirm HEAD-checks the object the browser just PUT: it must exist
@@ -209,6 +241,7 @@ func (h *Handler) Confirm(w http.ResponseWriter, r *http.Request) {
 		SizeBytes:   verified.SizeBytes,
 		Status:      StatusConfirmed,
 		PublicURL:   verified.PublicURL,
+		ImageURL:    verified.DisplayURL,
 	})
 }
 

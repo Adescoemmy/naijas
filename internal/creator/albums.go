@@ -11,7 +11,6 @@ import (
 
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/media"
-	"naija-stream-auth/internal/upload"
 )
 
 // Studio albums: a creator groups uploaded tracks into an album whose
@@ -61,26 +60,26 @@ func (h *Handler) CreateAlbum(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := media.AlbumInput{Title: title, Genre: genre, ReleaseDate: req.ReleaseDate}
-	coverKey := strings.TrimSpace(req.CoverObjectKey)
-	if coverKey == "" && req.CoverURL != nil && strings.HasPrefix(*req.CoverURL, "uploads/") {
-		coverKey = *req.CoverURL
+	// Album cover: own uploaded image only (kind=album_cover or
+	// poster), stored as the object key in cover_url +
+	// cover_object_key. External/dead URLs are rejected.
+	coverRef := strings.TrimSpace(req.CoverObjectKey)
+	if coverRef == "" && req.CoverURL != nil {
+		coverRef = strings.TrimSpace(*req.CoverURL)
 	}
-	if coverKey != "" {
-		verified, err := h.verifiedUpload(r, creatorID, coverKey, upload.KindPoster)
+	if coverRef != "" {
+		if h.Uploads == nil {
+			httputil.ErrorCode(w, http.StatusNotImplemented, "STORAGE_NOT_CONFIGURED",
+				"uploads are not configured yet — storage credentials are missing")
+			return
+		}
+		verified, err := h.Uploads.VerifyImageRef(r.Context(), creatorID, coverRef)
 		if err != nil {
 			writeUploadError(w, err)
 			return
 		}
 		in.CoverObjectKey = &verified.ObjectKey
-		if verified.PublicURL != "" {
-			in.CoverURL = &verified.PublicURL
-		}
-	} else if req.CoverURL != nil && *req.CoverURL != "" {
-		if !strings.HasPrefix(*req.CoverURL, "https://") && !strings.HasPrefix(*req.CoverURL, "http://") {
-			httputil.Error(w, http.StatusBadRequest, "cover_url must be an http(s) URL or an uploaded poster key")
-			return
-		}
-		in.CoverURL = req.CoverURL
+		in.CoverURL = &verified.ObjectKey
 	}
 
 	album, err := h.Media.CreateAlbum(r.Context(), creatorID, in)

@@ -12,8 +12,36 @@ import (
 const (
 	KindAudio  = "audio"  // music track file
 	KindVideo  = "video"  // on-demand video file
-	KindPoster = "poster" // cover art / poster image
+	KindPoster = "poster" // event poster / track & video artwork
+
+	// Image kinds for every other picture the API returns. They share
+	// the poster image types but carry their own size caps, and the
+	// kind segment in the object key says what the upload is for.
+	// uploads.kind accepts them from migrations/007_image_urls.sql;
+	// before that runs, presign records fail the old CHECK and the
+	// handler degrades to stateless HEAD checks (see handlers.go).
+	KindAvatar        = "avatar"         // users.avatar_url
+	KindBanner        = "banner"         // users/creator_profiles.banner_url
+	KindAlbumCover    = "album_cover"    // albums.cover_url
+	KindPlaylistCover = "playlist_cover" // playlists.cover_url
+	KindGiftIcon      = "gift_icon"      // gift_catalog.icon_url (admin)
+
+	// KindImage is not a presign kind: it is the "any image kind"
+	// expectation attach flows pass to Service.Verify, so a poster
+	// upload can be attached as a banner and vice versa — the bytes
+	// were already type/size checked as an image either way.
+	KindImage = "image"
 )
+
+// IsImageKind reports whether kind is one of the image kinds above.
+func IsImageKind(kind string) bool {
+	switch kind {
+	case KindPoster, KindAvatar, KindBanner, KindAlbumCover,
+		KindPlaylistCover, KindGiftIcon:
+		return true
+	}
+	return false
+}
 
 // Default per-kind size caps. Config can lower (or raise) them via
 // STORAGE_MAX_AUDIO_BYTES / STORAGE_MAX_VIDEO_BYTES /
@@ -22,6 +50,12 @@ const (
 	DefaultMaxAudioBytes  int64 = 200 << 20 // 200 MiB
 	DefaultMaxVideoBytes  int64 = 2 << 30   // 2 GiB
 	DefaultMaxPosterBytes int64 = 20 << 20  // 20 MiB
+	// Smaller pictures get smaller caps: an avatar or gift icon has
+	// no business being a 20 MiB file. STORAGE_MAX_POSTER_BYTES, when
+	// set, caps every image kind (see Limits.capFor).
+	DefaultMaxAvatarBytes int64 = 5 << 20  // 5 MiB
+	DefaultMaxBannerBytes int64 = 10 << 20 // 10 MiB
+	DefaultMaxIconBytes   int64 = 2 << 20  // 2 MiB
 )
 
 // allowedTypes maps kind -> content-type -> accepted file extensions.
@@ -45,12 +79,22 @@ var allowedTypes = map[string]map[string][]string{
 		"video/webm":       {".webm"},
 		"video/x-matroska": {".mkv"},
 	},
-	KindPoster: {
-		"image/jpeg": {".jpg", ".jpeg"},
-		"image/png":  {".png"},
-		"image/webp": {".webp"},
-		"image/gif":  {".gif"},
-	},
+	KindPoster:        imageTypes,
+	KindAvatar:        imageTypes,
+	KindBanner:        imageTypes,
+	KindAlbumCover:    imageTypes,
+	KindPlaylistCover: imageTypes,
+	KindGiftIcon:      imageTypes,
+}
+
+// imageTypes is the one image allowlist every image kind shares. No
+// SVG: it is script-bearing markup, and these files are served from
+// a public base / signed URL straight to browsers.
+var imageTypes = map[string][]string{
+	"image/jpeg": {".jpg", ".jpeg"},
+	"image/png":  {".png"},
+	"image/webp": {".webp"},
+	"image/gif":  {".gif"},
 }
 
 // NormalizeKind maps studio wording onto a kind. "" means "infer from
@@ -63,8 +107,19 @@ func NormalizeKind(raw string) (string, bool) {
 		return KindAudio, true
 	case "video", "vod":
 		return KindVideo, true
-	case "poster", "cover", "image", "artwork", "thumbnail":
+	case "poster", "cover", "image", "artwork", "thumbnail",
+		"event_poster", "track_cover", "video_thumbnail":
 		return KindPoster, true
+	case "avatar", "profile_picture", "profile_photo":
+		return KindAvatar, true
+	case "banner", "profile_banner", "creator_banner", "cover_photo":
+		return KindBanner, true
+	case "album_cover", "album_artwork":
+		return KindAlbumCover, true
+	case "playlist_cover", "playlist_artwork":
+		return KindPlaylistCover, true
+	case "gift_icon", "icon":
+		return KindGiftIcon, true
 	}
 	return "", false
 }
@@ -72,8 +127,13 @@ func NormalizeKind(raw string) (string, bool) {
 // KindForContentType infers the kind from an allowed content type.
 func KindForContentType(contentType string) (string, bool) {
 	contentType = normalizeContentType(contentType)
-	for kind, types := range allowedTypes {
-		if _, ok := types[contentType]; ok {
+	// Image types belong to every image kind; inference (no kind
+	// sent) lands on poster, the original generic image kind.
+	if _, ok := imageTypes[contentType]; ok {
+		return KindPoster, true
+	}
+	for _, kind := range []string{KindAudio, KindVideo} {
+		if _, ok := allowedTypes[kind][contentType]; ok {
 			return kind, true
 		}
 	}
@@ -109,11 +169,26 @@ func (l Limits) capFor(kind string) int64 {
 			return l.VideoBytes
 		}
 		return DefaultMaxVideoBytes
-	case KindPoster:
+	case KindPoster, KindAlbumCover, KindPlaylistCover:
 		if l.PosterBytes > 0 {
 			return l.PosterBytes
 		}
 		return DefaultMaxPosterBytes
+	case KindAvatar:
+		if l.PosterBytes > 0 && l.PosterBytes < DefaultMaxAvatarBytes {
+			return l.PosterBytes
+		}
+		return DefaultMaxAvatarBytes
+	case KindBanner:
+		if l.PosterBytes > 0 && l.PosterBytes < DefaultMaxBannerBytes {
+			return l.PosterBytes
+		}
+		return DefaultMaxBannerBytes
+	case KindGiftIcon:
+		if l.PosterBytes > 0 && l.PosterBytes < DefaultMaxIconBytes {
+			return l.PosterBytes
+		}
+		return DefaultMaxIconBytes
 	}
 	return 0
 }
@@ -134,7 +209,7 @@ func (e *ValidationError) Error() string { return e.Message }
 func (l Limits) ValidateDeclared(kind, filename, contentType string, sizeBytes int64) (string, int64, error) {
 	kind, ok := NormalizeKind(kind)
 	if !ok {
-		return "", 0, &ValidationError{Code: "INVALID_KIND", Message: "kind must be audio, video or poster"}
+		return "", 0, &ValidationError{Code: "INVALID_KIND", Message: "kind must be audio, video, poster, avatar, banner, album_cover, playlist_cover or gift_icon"}
 	}
 	contentType = normalizeContentType(contentType)
 	inferred, ok := KindForContentType(contentType)
@@ -144,7 +219,7 @@ func (l Limits) ValidateDeclared(kind, filename, contentType string, sizeBytes i
 	}
 	if kind == "" {
 		kind = inferred
-	} else if kind != inferred {
+	} else if kind != inferred && !(IsImageKind(kind) && IsImageKind(inferred)) {
 		return "", 0, &ValidationError{Code: "KIND_TYPE_MISMATCH",
 			Message: "file type does not match the selected content kind"}
 	}
@@ -199,7 +274,7 @@ func (l Limits) ValidateActual(kind, declaredType, actualType string, actualSize
 }
 
 // MediaTypeForKind maps an upload kind onto media_assets.media_type
-// ("" for posters, which are artwork, not catalog assets).
+// ("" for image kinds, which are artwork, not catalog assets).
 func MediaTypeForKind(kind string) string {
 	switch kind {
 	case KindAudio:

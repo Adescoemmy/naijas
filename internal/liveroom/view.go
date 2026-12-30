@@ -18,7 +18,7 @@ const roomViewColumns = `
 	lr.peak_viewer_count, lr.like_count, lr.playback_hls_url,
 	COALESCE(lr.replay_on, true), lr.started_at, lr.ended_at, lr.created_at,
 	COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
-	COALESCE(e.poster_url, cp.banner_url)`
+	e.poster_url, cp.banner_url`
 
 const roomViewFrom = `
 	FROM live_rooms lr
@@ -39,14 +39,15 @@ func viewerStateColumns(param string) string {
 			WHERE bm.target_type = 'live_room' AND bm.target_id = lr.id AND bm.user_id = ` + param + `))`
 }
 
-func scanRoomView(row pgx.Row) (*RoomView, error) {
+func (r *Repository) scanRoomView(row pgx.Row) (*RoomView, error) {
 	var v RoomView
+	var bannerURL *string
 	err := row.Scan(
 		&v.ID, &v.CreatorID, &v.EventID, &v.Title, &v.Category, &v.Audience, &v.Status,
 		&v.AllowGifts, &v.StageGoalCoins, &v.StageRaisedCoins, &v.ViewerCount,
 		&v.PeakViewerCount, &v.LikeCount, &v.PlaybackHLSURL,
 		&v.ReplayOn, &v.StartedAt, &v.EndedAt, &v.CreatedAt,
-		&v.HostName, &v.HostHandle, &v.HostAvatar, &v.PosterURL,
+		&v.HostName, &v.HostHandle, &v.HostAvatar, &v.PosterURL, &bannerURL,
 		&v.PolicyAccepted, &v.Liked, &v.Bookmarked,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -54,6 +55,13 @@ func scanRoomView(row pgx.Row) (*RoomView, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	v.HostAvatar = r.imageURL(v.HostAvatar)
+	// Event poster first, creator banner fallback — resolved in Go
+	// so a dead poster URL cannot shadow a real banner.
+	v.PosterURL = r.imageURL(v.PosterURL)
+	if v.PosterURL == nil {
+		v.PosterURL = r.imageURL(bannerURL)
 	}
 	v.Image = v.PosterURL
 	return &v, nil
@@ -67,7 +75,7 @@ func (r *Repository) queryRoomViews(ctx context.Context, query string, args ...i
 	defer rows.Close()
 	views := []RoomView{}
 	for rows.Next() {
-		v, err := scanRoomView(rows)
+		v, err := r.scanRoomView(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +96,7 @@ func (r *Repository) ListViews(ctx context.Context, viewerID *uuid.UUID, status 
 
 // FindViewByID backs GET /live-rooms/{id}.
 func (r *Repository) FindViewByID(ctx context.Context, viewerID *uuid.UUID, roomID uuid.UUID) (*RoomView, error) {
-	return scanRoomView(r.pool.QueryRow(ctx, `
+	return r.scanRoomView(r.pool.QueryRow(ctx, `
 		SELECT `+roomViewColumns+viewerStateColumns("$2")+roomViewFrom+`
 		WHERE lr.id = $1`, roomID, viewerID))
 }

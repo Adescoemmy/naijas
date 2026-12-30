@@ -24,6 +24,7 @@ type CreatorStats struct {
 	TracksCount int `json:"tracks_count"`
 	VideosCount int `json:"videos_count"` // video + replay media
 	AlbumsCount int `json:"albums_count"`
+	PostsCount  int `json:"posts_count"` // forum_posts by the creator
 }
 
 // CreatorEventSummary is one event card on the profile. ViewerCount is
@@ -121,6 +122,9 @@ func (c *CreatorDetail) ensureSections() {
 	if c.Videos == nil {
 		c.Videos = []CreatorMediaSummary{}
 	}
+	if c.Posts == nil {
+		c.Posts = []CreatorPost{}
+	}
 	if c.SuggestedCreators == nil {
 		c.SuggestedCreators = []CreatorSummary{}
 	}
@@ -149,6 +153,9 @@ func (r *Repository) loadCreatorSections(ctx context.Context, c *CreatorDetail) 
 	if c.Albums, err = r.creatorAlbums(ctx, c.UserID); err != nil {
 		return err
 	}
+	if c.Posts, err = r.creatorPosts(ctx, c.UserID); err != nil {
+		return err
+	}
 	if c.SuggestedCreators, err = r.suggestedCreators(ctx, c); err != nil {
 		return err
 	}
@@ -172,11 +179,12 @@ func (r *Repository) loadCreatorCounts(ctx context.Context, c *CreatorDetail) er
 			(SELECT COUNT(*) FROM media_assets
 			  WHERE creator_id = $1 AND media_type IN ('video', 'replay')
 			    AND transcode_status = 'published' AND visibility = 'public'),
-			(SELECT COUNT(*) FROM albums WHERE creator_id = $1)`,
+			(SELECT COUNT(*) FROM albums WHERE creator_id = $1),
+			(SELECT COUNT(*) FROM forum_posts WHERE author_id = $1)`,
 		c.UserID).Scan(
 		&c.FollowingCount, &c.LiveRoomID,
 		&c.Stats.EventsCount, &c.Stats.TracksCount,
-		&c.Stats.VideosCount, &c.Stats.AlbumsCount,
+		&c.Stats.VideosCount, &c.Stats.AlbumsCount, &c.Stats.PostsCount,
 	)
 }
 
@@ -216,6 +224,7 @@ func (r *Repository) creatorEvents(ctx context.Context, creatorID uuid.UUID) ([]
 		); err != nil {
 			return nil, err
 		}
+		e.PosterURL = r.imageURL(e.PosterURL)
 		events = append(events, e)
 	}
 	return events, rows.Err()
@@ -227,7 +236,7 @@ func (r *Repository) creatorBroadcasts(ctx context.Context, creatorID uuid.UUID)
 	rows, err := r.pool.Query(ctx, `
 		SELECT lr.id, lr.creator_id, lr.event_id, lr.title, lr.category,
 		       lr.status, lr.viewer_count, lr.peak_viewer_count,
-		       COALESCE(e.poster_url, cp.banner_url),
+		       e.poster_url, cp.banner_url,
 		       lr.started_at, lr.ended_at, lr.created_at
 		FROM live_rooms lr
 		LEFT JOIN events e ON e.id = lr.event_id
@@ -245,12 +254,19 @@ func (r *Repository) creatorBroadcasts(ctx context.Context, creatorID uuid.UUID)
 	broadcasts := []CreatorBroadcast{}
 	for rows.Next() {
 		var b CreatorBroadcast
+		var bannerURL *string
 		if err := rows.Scan(
 			&b.ID, &b.CreatorID, &b.EventID, &b.Title, &b.Category,
-			&b.Status, &b.ViewerCount, &b.PeakViewerCount, &b.PosterURL,
+			&b.Status, &b.ViewerCount, &b.PeakViewerCount, &b.PosterURL, &bannerURL,
 			&b.StartedAt, &b.EndedAt, &b.CreatedAt,
 		); err != nil {
 			return nil, err
+		}
+		// Event poster first, creator banner as fallback — resolved
+		// in Go so a dead poster URL cannot shadow a real banner.
+		b.PosterURL = r.imageURL(b.PosterURL)
+		if b.PosterURL == nil {
+			b.PosterURL = r.imageURL(bannerURL)
 		}
 		b.ThumbnailURL = b.PosterURL
 		broadcasts = append(broadcasts, b)
@@ -263,7 +279,7 @@ func (r *Repository) creatorBroadcasts(ctx context.Context, creatorID uuid.UUID)
 func (r *Repository) creatorMedia(ctx context.Context, creatorID uuid.UUID, typeFilter string) ([]CreatorMediaSummary, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT m.id, m.creator_id, m.media_type, m.title, m.genre, m.album_id,
-		       m.cover_url, m.duration_sec, m.play_count, m.created_at
+		       m.cover_url, m.cover_object_key, m.duration_sec, m.play_count, m.created_at
 		FROM media_assets m
 		WHERE m.creator_id = $1 AND `+typeFilter+`
 		  AND m.transcode_status = 'published' AND m.visibility = 'public'
@@ -277,12 +293,14 @@ func (r *Repository) creatorMedia(ctx context.Context, creatorID uuid.UUID, type
 	media := []CreatorMediaSummary{}
 	for rows.Next() {
 		var m CreatorMediaSummary
+		var coverObjectKey *string
 		if err := rows.Scan(
 			&m.ID, &m.CreatorID, &m.MediaType, &m.Title, &m.Genre, &m.AlbumID,
-			&m.CoverURL, &m.DurationSec, &m.PlayCount, &m.CreatedAt,
+			&m.CoverURL, &coverObjectKey, &m.DurationSec, &m.PlayCount, &m.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
+		m.CoverURL = r.imageWithKey(m.CoverURL, coverObjectKey)
 		m.PosterURL = m.CoverURL
 		m.ThumbnailURL = m.CoverURL
 		media = append(media, m)
@@ -292,7 +310,7 @@ func (r *Repository) creatorMedia(ctx context.Context, creatorID uuid.UUID, type
 
 func (r *Repository) creatorAlbums(ctx context.Context, creatorID uuid.UUID) ([]CreatorAlbumSummary, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT a.id, a.creator_id, a.title, a.genre, a.cover_url,
+		SELECT a.id, a.creator_id, a.title, a.genre, a.cover_url, a.cover_object_key,
 		       a.release_date, a.created_at,
 		       (SELECT COUNT(*) FROM media_assets m
 		         WHERE m.album_id = a.id AND m.media_type = 'track'
@@ -309,12 +327,14 @@ func (r *Repository) creatorAlbums(ctx context.Context, creatorID uuid.UUID) ([]
 	albums := []CreatorAlbumSummary{}
 	for rows.Next() {
 		var a CreatorAlbumSummary
+		var coverObjectKey *string
 		if err := rows.Scan(
-			&a.ID, &a.CreatorID, &a.Title, &a.Genre, &a.CoverURL,
+			&a.ID, &a.CreatorID, &a.Title, &a.Genre, &a.CoverURL, &coverObjectKey,
 			&a.ReleaseDate, &a.CreatedAt, &a.TrackCount,
 		); err != nil {
 			return nil, err
 		}
+		a.CoverURL = r.imageWithKey(a.CoverURL, coverObjectKey)
 		albums = append(albums, a)
 	}
 	return albums, rows.Err()
@@ -340,6 +360,7 @@ func (r *Repository) suggestedCreators(ctx context.Context, c *CreatorDetail) ([
 		if err := rows.Scan(&s.UserID, &s.Handle, &s.StageName, &s.Category, &s.AvatarURL, &s.VerifiedBadge, &s.FollowerCount, &s.BannerURL, &s.IsLive); err != nil {
 			return nil, err
 		}
+		r.resolveCreator(&s)
 		creators = append(creators, s)
 	}
 	return creators, rows.Err()

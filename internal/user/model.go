@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"naija-stream-auth/internal/storage"
 )
 
 // Role values match the CHECK constraint on users.role.
@@ -83,11 +85,15 @@ func (u *User) ToPublicView() PublicView {
 		currency = "NGN"
 	}
 	view := PublicView{
-		ID:                u.ID,
-		Email:             u.Email,
-		FullName:          u.FullName,
-		Handle:            u.Handle,
-		AvatarURL:         u.AvatarURL,
+		ID:       u.ID,
+		Email:    u.Email,
+		FullName: u.FullName,
+		Handle:   u.Handle,
+		// Filtered even without a storage client: a dead Stitch URL
+		// or bare upload key must never reach a response. Repository
+		// scans resolve keys to display URLs before this point, and
+		// those pass through here unchanged.
+		AvatarURL:         (*storage.Client)(nil).ResolveImageURL(u.AvatarURL),
 		Role:              u.Role,
 		KycStatus:         "none",
 		PreferredCurrency: currency,

@@ -239,7 +239,7 @@ func (c Config) apiRequest(ctx context.Context, method, apiPath string) (*http.R
 	return c.httpClient().Do(req)
 }
 
-// PathState is the subset of GET /v3/paths/get/<path> we use.
+// PathState is the subset of a /v3/paths/list item we use.
 type PathState struct {
 	Name        string `json:"name"`
 	Ready       bool   `json:"ready"`
@@ -251,35 +251,93 @@ type PathState struct {
 	} `json:"readers"`
 }
 
+// ViewerState is one room's reader count + publisher readiness.
+type ViewerState struct {
+	Count int
+	Ready bool
+}
+
+// listPaths fetches every path MediaMTX currently knows about in one
+// call (GET /v3/paths/list, paginated). We deliberately never call
+// /v3/paths/get/<path> per room: for a room that is "live" in the
+// database but has no publisher connected yet (seeded rooms, encoder
+// not started), MediaMTX answers 404 and logs
+// "ERR [API] path not found" on every poll, which floods its log
+// every sync interval. The list endpoint returns 200 with the paths
+// that exist; a room missing from it simply has no publisher.
+func (c Config) listPaths(ctx context.Context) ([]PathState, error) {
+	if !c.APIConfigured() {
+		return nil, fmt.Errorf("mediamtx: control API not configured")
+	}
+	var all []PathState
+	for page := 0; ; page++ {
+		resp, err := c.apiRequest(ctx, http.MethodGet,
+			fmt.Sprintf("/v3/paths/list?page=%d&itemsPerPage=200", page))
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("mediamtx: paths/list status %d: %s",
+				resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var list struct {
+			ItemCount int         `json:"itemCount"`
+			PageCount int         `json:"pageCount"`
+			Items     []PathState `json:"items"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&list)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("mediamtx: paths/list decode: %w", decodeErr)
+		}
+		all = append(all, list.Items...)
+		if list.PageCount <= page+1 || len(list.Items) == 0 {
+			return all, nil
+		}
+	}
+}
+
+// ViewerCounts returns reader counts for the given rooms from a single
+// paths/list call. Rooms with no publisher on MediaMTX are absent
+// from the result (not an error): the caller leaves their stored
+// count alone and the unavailable hook owns ending rooms.
+func (c Config) ViewerCounts(ctx context.Context, roomIDs []uuid.UUID) (map[uuid.UUID]ViewerState, error) {
+	paths, err := c.listPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]uuid.UUID, len(roomIDs))
+	for _, id := range roomIDs {
+		wanted[Path(id)] = id
+	}
+	out := make(map[uuid.UUID]ViewerState, len(roomIDs))
+	for _, state := range paths {
+		roomID, ok := wanted[state.Name]
+		if !ok {
+			continue
+		}
+		count := len(state.Readers)
+		if state.ReaderCount > count {
+			count = state.ReaderCount
+		}
+		out[roomID] = ViewerState{Count: count, Ready: state.Ready || state.Available}
+	}
+	return out, nil
+}
+
 // ViewerCount returns how many readers (HLS sessions, WHEP, ...) are on
 // the room's path right now, and whether a publisher is connected.
-// A 404 from the API (path never seen) is reported as zero viewers and
-// not-ready, not an error.
+// A room MediaMTX has never seen is zero viewers / not-ready, not an
+// error (see listPaths for why this goes through paths/list).
 func (c Config) ViewerCount(ctx context.Context, roomID uuid.UUID) (count int, ready bool, err error) {
-	if !c.APIConfigured() {
-		return 0, false, fmt.Errorf("mediamtx: control API not configured")
-	}
-	resp, err := c.apiRequest(ctx, http.MethodGet, "/v3/paths/get/"+Path(roomID))
+	states, err := c.ViewerCounts(ctx, []uuid.UUID{roomID})
 	if err != nil {
 		return 0, false, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return 0, false, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return 0, false, fmt.Errorf("mediamtx: paths/get status %d", resp.StatusCode)
-	}
-	var state PathState
-	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
-		return 0, false, err
-	}
-	count = len(state.Readers)
-	if state.ReaderCount > count {
-		count = state.ReaderCount
-	}
-	return count, state.Ready || state.Available, nil
+	state := states[roomID]
+	return state.Count, state.Ready, nil
 }
 
 type apiSession struct {

@@ -18,6 +18,7 @@ import (
 	"naija-stream-auth/internal/otp"
 	"naija-stream-auth/internal/security"
 	"naija-stream-auth/internal/token"
+	"naija-stream-auth/internal/upload"
 	"naija-stream-auth/internal/user"
 )
 
@@ -59,6 +60,12 @@ type Handler struct {
 	// AuthRateLimit, when set, wraps the credential endpoints
 	// (register/verify/resend/login/forgot/reset/oauth) — see routes.go.
 	AuthRateLimit func(http.Handler) http.Handler
+	// Uploads verifies avatar/banner image attaches on PATCH /me:
+	// the client uploads via POST /uploads/presign+confirm, then
+	// sends the object_key (avatar_object_key / banner_object_key,
+	// or as avatar_url/banner_url). Nil/unconfigured: image changes
+	// answer 501 STORAGE_NOT_CONFIGURED, other fields still save.
+	Uploads *upload.Service
 }
 
 // auditLog records an auth event without ever failing the request:
@@ -577,17 +584,23 @@ func (h *Handler) GetMe(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateMeRequest struct {
-	FullName          *string `json:"full_name"`
+	FullName *string `json:"full_name"`
+	// AvatarURL/BannerURL accept the caller's own uploaded image
+	// (object key or its display URL); AvatarObjectKey/
+	// BannerObjectKey are the explicit spellings. External or dead
+	// URLs are rejected — see upload.Service.ImageField.
 	AvatarURL         *string `json:"avatar_url"`
+	AvatarObjectKey   *string `json:"avatar_object_key"`
 	PreferredCurrency *string `json:"preferred_currency"`
 	PlaybackQuality   *string `json:"playback_quality"`
 	// Handle is users.handle (unique); Bio/BannerURL/Location persist
 	// on users since migrations/005 (bio/banner also sync to
 	// creator_profiles for creators).
-	Handle    *string `json:"handle"`
-	Bio       *string `json:"bio"`
-	BannerURL *string `json:"banner_url"`
-	Location  *string `json:"location"`
+	Handle          *string `json:"handle"`
+	Bio             *string `json:"bio"`
+	BannerURL       *string `json:"banner_url"`
+	BannerObjectKey *string `json:"banner_object_key"`
+	Location        *string `json:"location"`
 }
 
 // UpdateMe applies a partial update to the caller's own profile.
@@ -615,6 +628,44 @@ func (h *Handler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 	if req.Handle != nil && !handleRegex.MatchString(*req.Handle) {
 		httputil.Error(w, http.StatusBadRequest, "handle must be 3-20 characters: letters, numbers or underscores only")
 		return
+	}
+
+	// Image attaches: resolve avatar/banner to verified own-upload
+	// object keys (stored canonically) before saving. Echoing the
+	// current display URL back is a no-op, so a name-only save from
+	// a form that round-trips the whole profile still works.
+	avatarRef := req.AvatarURL
+	if req.AvatarObjectKey != nil {
+		avatarRef = req.AvatarObjectKey
+	}
+	bannerRef := req.BannerURL
+	if req.BannerObjectKey != nil {
+		bannerRef = req.BannerObjectKey
+	}
+	if avatarRef != nil || bannerRef != nil {
+		if h.Uploads == nil {
+			httputil.ErrorCode(w, http.StatusNotImplemented, "STORAGE_NOT_CONFIGURED",
+				"uploads are not configured yet — storage credentials are missing")
+			return
+		}
+		current, err := h.Users.FindByID(r.Context(), userID)
+		if err != nil {
+			httputil.Error(w, http.StatusNotFound, "user not found")
+			return
+		}
+		currentView := h.Users.PublicViewFor(r.Context(), current)
+		avatar, err := h.Uploads.ImageField(r.Context(), userID, avatarRef, currentView.AvatarURL)
+		if err != nil {
+			upload.WriteError(w, err)
+			return
+		}
+		req.AvatarURL = avatar
+		banner, err := h.Uploads.ImageField(r.Context(), userID, bannerRef, currentView.BannerURL)
+		if err != nil {
+			upload.WriteError(w, err)
+			return
+		}
+		req.BannerURL = banner
 	}
 
 	updated, err := h.Users.UpdateProfile(r.Context(), userID, req.FullName, req.AvatarURL, req.PreferredCurrency, req.PlaybackQuality, req.Handle, req.Bio, req.BannerURL, req.Location)

@@ -156,6 +156,23 @@ func TestRouteRegistration(t *testing.T) {
 		"GET /api/v1/me/liked-songs",
 		"GET /api/v1/me/recently-played",
 		"GET /api/v1/me/playlists",
+		// Audit stream C: venues, creator posts, blocked accounts
+		"GET /api/v1/venues",
+		"GET /api/v1/creators/somehandle/posts",
+		"GET /api/v1/me/blocked-users",
+		"POST /api/v1/me/blocked-users",
+		"DELETE /api/v1/me/blocked-users/00000000-0000-0000-0000-000000000001",
+		// Image uploads (migration 007): generic user image uploads
+		// + admin gift catalog/icon uploads
+		"POST /api/v1/uploads/presign",
+		"POST /api/v1/uploads/confirm",
+		"DELETE /api/v1/uploads",
+		"GET /api/v1/admin/gifts",
+		"POST /api/v1/admin/gifts",
+		"PUT /api/v1/admin/gifts/rose",
+		"PATCH /api/v1/admin/gifts/rose",
+		"POST /api/v1/admin/uploads/presign",
+		"POST /api/v1/admin/uploads/confirm",
 	}
 	for _, w := range want {
 		parts := strings.SplitN(w, " ", 2)

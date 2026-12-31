@@ -42,8 +42,14 @@ func NormalizeContentStatus(raw string) (string, bool) {
 		return "published", true
 	case "processing":
 		return "processing", true
-	case "uploading", "draft", "pending":
+	case "uploading", "pending":
 		return "uploading", true
+	case "draft":
+		// Real draft state (migration 010); CreateContent falls back
+		// to 'uploading' on a pre-010 schema.
+		return "draft", true
+	case "rejected":
+		return "rejected", true
 	case "failed":
 		return "failed", true
 	}
@@ -139,12 +145,113 @@ func (r *Repository) PlaylistTracks(ctx context.Context, playlistID uuid.UUID) (
 // ---- Creator studio content (media_assets owned by the caller) ----
 
 // ListContentByCreator returns everything the creator registered, any
-// status/visibility, newest first.
+// status/visibility, newest first, with release language and the
+// creator's own saved/bookmark state for Manage Content.
 func (r *Repository) ListContentByCreator(ctx context.Context, creatorID uuid.UUID, limit int) ([]Asset, error) {
-	return r.queryAssets(ctx, `
+	assets, err := r.queryAssets(ctx, `
 		SELECT `+assetColumns+assetFrom+`
 		WHERE m.creator_id = $1
 		ORDER BY m.created_at DESC LIMIT $2`, creatorID, limit)
+	if err != nil || len(assets) == 0 {
+		return assets, err
+	}
+	ids := make([]uuid.UUID, len(assets))
+	byID := make(map[uuid.UUID]*Asset, len(assets))
+	for i := range assets {
+		ids[i] = assets[i].ID
+		byID[assets[i].ID] = &assets[i]
+	}
+	// Language column arrives with migration 010; absent = unset.
+	if rows, err := r.pool.Query(ctx,
+		`SELECT id, language FROM media_assets WHERE id = ANY($1)`, ids); err == nil {
+		for rows.Next() {
+			var id uuid.UUID
+			var language *string
+			if err := rows.Scan(&id, &language); err == nil && byID[id] != nil {
+				byID[id].Language = language
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := r.pool.Query(ctx,
+		`SELECT asset_id FROM saved_tracks WHERE user_id = $1 AND asset_id = ANY($2)`,
+		creatorID, ids); err == nil {
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err == nil && byID[id] != nil {
+				byID[id].Saved = true
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := r.pool.Query(ctx,
+		`SELECT target_id FROM user_bookmarks
+		 WHERE user_id = $1 AND target_type = 'media_asset' AND target_id = ANY($2)`,
+		creatorID, ids); err == nil {
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err == nil && byID[id] != nil {
+				byID[id].Bookmarked = true
+			}
+		}
+		rows.Close()
+	}
+	return assets, nil
+}
+
+// ContentPatch is a Manage Content edit; nil leaves a field unchanged.
+type ContentPatch struct {
+	Title       *string
+	Description *string
+	Genre       *string
+	Language    *string
+	Access      *string // normalized visibility
+	Status      *string // normalized transcode_status
+}
+
+// UpdateContent applies a patch to the creator's own asset.
+// ErrNotFound when it does not exist or belongs to someone else.
+func (r *Repository) UpdateContent(ctx context.Context, creatorID, assetID uuid.UUID, p ContentPatch) (*Asset, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE media_assets SET
+			title = COALESCE($3, title),
+			description = COALESCE($4, description),
+			genre = COALESCE($5, genre),
+			visibility = COALESCE($6, visibility),
+			transcode_status = COALESCE($7, transcode_status)
+		WHERE id = $1 AND creator_id = $2`,
+		assetID, creatorID, p.Title, p.Description, p.Genre, p.Access, p.Status)
+	if err != nil && p.Status != nil && *p.Status == "draft" {
+		// Pre-migration-010 check constraint: draft reads back as
+		// uploading there, exactly as before.
+		uploading := "uploading"
+		p.Status = &uploading
+		tag, err = r.pool.Exec(ctx, `
+			UPDATE media_assets SET
+				title = COALESCE($3, title),
+				description = COALESCE($4, description),
+				genre = COALESCE($5, genre),
+				visibility = COALESCE($6, visibility),
+				transcode_status = COALESCE($7, transcode_status)
+			WHERE id = $1 AND creator_id = $2`,
+			assetID, creatorID, p.Title, p.Description, p.Genre, p.Access, p.Status)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	if p.Language != nil {
+		_, _ = r.pool.Exec(ctx,
+			`UPDATE media_assets SET language = $3 WHERE id = $1 AND creator_id = $2`,
+			assetID, creatorID, p.Language)
+	}
+	asset, err := r.FindByID(ctx, assetID)
+	if err == nil && p.Language != nil {
+		asset.Language = p.Language
+	}
+	return asset, err
 }
 
 // ContentInput is a studio upload registration: the object already went
@@ -169,6 +276,7 @@ type ContentInput struct {
 	DurationSec    *int
 	AlbumID        *uuid.UUID
 	TrackNumber    *int
+	Language       *string
 }
 
 func (r *Repository) CreateContent(ctx context.Context, creatorID uuid.UUID, in ContentInput) (*Asset, error) {
@@ -194,16 +302,38 @@ func (r *Repository) CreateContent(ctx context.Context, creatorID uuid.UUID, in 
 		INSERT INTO media_assets
 			(creator_id, media_type, title, description, genre, album_id, track_number,
 			 duration_sec, visibility, transcode_status, hls_master_url, cover_url,
-			 object_key, cover_object_key, content_type, size_bytes)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			 object_key, cover_object_key, content_type, size_bytes, language)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		RETURNING id`,
 		creatorID, in.MediaType, in.Title, in.Description, in.Genre, in.AlbumID, in.TrackNumber,
 		in.DurationSec, in.Access, in.Status, playbackRef, in.CoverURL,
-		objectKey, in.CoverObjectKey, in.ContentType, in.SizeBytes).Scan(&id)
+		objectKey, in.CoverObjectKey, in.ContentType, in.SizeBytes, in.Language).Scan(&id)
 	if err != nil {
-		return nil, err
+		// Pre-migration-010 schema (no language column, draft not in
+		// the status check): register exactly as before.
+		status := in.Status
+		if status == "draft" || status == "rejected" {
+			status = "uploading"
+		}
+		err = r.pool.QueryRow(ctx, `
+			INSERT INTO media_assets
+				(creator_id, media_type, title, description, genre, album_id, track_number,
+				 duration_sec, visibility, transcode_status, hls_master_url, cover_url,
+				 object_key, cover_object_key, content_type, size_bytes)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			RETURNING id`,
+			creatorID, in.MediaType, in.Title, in.Description, in.Genre, in.AlbumID, in.TrackNumber,
+			in.DurationSec, in.Access, status, playbackRef, in.CoverURL,
+			objectKey, in.CoverObjectKey, in.ContentType, in.SizeBytes).Scan(&id)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return r.FindByID(ctx, id)
+	asset, err := r.FindByID(ctx, id)
+	if err == nil {
+		asset.Language = in.Language
+	}
+	return asset, err
 }
 
 // DeleteContent removes one of the creator's own assets and returns it

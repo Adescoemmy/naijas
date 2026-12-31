@@ -35,12 +35,14 @@ type Plan struct {
 
 func (p *Plan) PriceFor(currency string) int {
 	switch currency {
+	case "NGN":
+		return p.PriceNGN
 	case "USD":
 		return p.PriceUSD
 	case "GBP":
 		return p.PriceGBP
 	default:
-		return p.PriceNGN
+		return 0 // unsupported currency: checkout rejects, never NGN fallback
 	}
 }
 

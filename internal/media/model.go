@@ -14,12 +14,19 @@ const (
 )
 
 type Asset struct {
-	ID          uuid.UUID  `json:"id"`
-	CreatorID   uuid.UUID  `json:"creator_id"`
-	MediaType   string     `json:"media_type"`
-	Title       string     `json:"title"`
-	Description *string    `json:"description,omitempty"`
-	Genre       *string    `json:"genre,omitempty"`
+	ID          uuid.UUID `json:"id"`
+	CreatorID   uuid.UUID `json:"creator_id"`
+	MediaType   string    `json:"media_type"`
+	Title       string    `json:"title"`
+	Description *string   `json:"description,omitempty"`
+	Genre       *string   `json:"genre,omitempty"`
+	// Language is the release language from Upload Content
+	// (migration 010); nil on rows/catalogs that never set it.
+	Language *string `json:"language,omitempty"`
+	// Saved/Bookmarked are the caller's own state, filled on the
+	// studio content list (saved_tracks / user_bookmarks).
+	Saved       bool       `json:"saved"`
+	Bookmarked  bool       `json:"bookmarked"`
 	AlbumID     *uuid.UUID `json:"album_id,omitempty"`
 	TrackNumber *int       `json:"track_number,omitempty"`
 	DurationSec *int       `json:"duration_sec,omitempty"`
@@ -41,6 +48,14 @@ type Asset struct {
 	SizeBytes      *int64  `json:"size_bytes,omitempty"`
 	PlayCount      int64   `json:"play_count"`
 	DownloadCount  int64   `json:"download_count"`
+	// LikeCount is the saved_tracks total for this asset (the same
+	// rows behind track likes, so video/replay likes persist the
+	// same way); Liked is the caller's own state, filled on detail
+	// and list responses for signed-in callers. ShareCount is
+	// media_assets.share_count.
+	LikeCount  int64 `json:"like_count"`
+	Liked      bool  `json:"liked"`
+	ShareCount int64 `json:"share_count"`
 	// Creator identity for cards, joined from users/creator_profiles.
 	CreatorName   string    `json:"creator_name,omitempty"`
 	CreatorHandle string    `json:"creator_handle,omitempty"`
@@ -59,6 +74,18 @@ type Album struct {
 	ReleaseDate    *time.Time `json:"release_date,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	Tracks         []Asset    `json:"tracks"`
+	// Artist identity for the album header (detail only; list rows
+	// leave these empty). Bio is the artist bio/location slot source.
+	ArtistName          string  `json:"artist_name,omitempty"`
+	ArtistHandle        string  `json:"artist_handle,omitempty"`
+	ArtistAvatar        *string `json:"artist_avatar,omitempty"`
+	ArtistBanner        *string `json:"artist_banner,omitempty"`
+	ArtistCategory      string  `json:"artist_category,omitempty"`
+	ArtistBio           *string `json:"artist_bio,omitempty"`
+	ArtistFollowerCount int     `json:"artist_follower_count,omitempty"`
+	ArtistVerified      bool    `json:"artist_verified,omitempty"`
+	// Playlists featuring this album's tracks (detail only).
+	Playlists []PlaylistSummary `json:"playlists,omitempty"`
 }
 
 type Playlist struct {
@@ -97,6 +124,7 @@ type DownloadEntry struct {
 	MediaType   string    `json:"media_type"`
 	CoverURL    *string   `json:"cover_url,omitempty"`
 	CreatorName string    `json:"creator_name,omitempty"`
+	DurationSec *int      `json:"duration_sec,omitempty"`
 	SizeBytes   int64     `json:"size_bytes"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	CreatedAt   time.Time `json:"created_at"`

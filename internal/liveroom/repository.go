@@ -53,11 +53,54 @@ func scanRoom(row pgx.Row) (*LiveRoom, error) {
 // Create starts a new room in 'offline' status — call GoLive to actually start streaming.
 // eventID is nil for a spontaneous creator live not tied to a ticketed event.
 func (r *Repository) Create(ctx context.Context, creatorID uuid.UUID, eventID *uuid.UUID, title, category, audience string) (*LiveRoom, error) {
+	return r.CreateWithOptions(ctx, creatorID, eventID, title, category, audience, RoomOptions{})
+}
+
+// RoomOptions are the Go Live Setup interaction rules + cover. Nil
+// booleans mean "not sent" and keep the schema default (allowed).
+type RoomOptions struct {
+	AllowGifts    *bool
+	AllowComments *bool
+	AllowShares   *bool
+	CoverURL      string
+}
+
+// CreateWithOptions is Create plus the setup toggles/cover. Before
+// migration 015 (no cover_url/allow_shares columns) it retries
+// without those two so go-live never breaks on an unmigrated schema;
+// gifts/comments columns exist since 001/008.
+func (r *Repository) CreateWithOptions(ctx context.Context, creatorID uuid.UUID, eventID *uuid.UUID, title, category, audience string, opts RoomOptions) (*LiveRoom, error) {
+	allow := func(v *bool) bool { return v == nil || *v }
+	var cover *string
+	if opts.CoverURL != "" {
+		cover = &opts.CoverURL
+	}
 	query := `
-		INSERT INTO live_rooms (creator_id, event_id, title, category, audience, status)
-		VALUES ($1, $2, $3, $4, $5, 'offline')
+		INSERT INTO live_rooms (creator_id, event_id, title, category, audience, status,
+			allow_gifts, allow_comments, allow_shares, cover_url)
+		VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9)
 		RETURNING ` + roomColumns
-	return scanRoom(r.pool.QueryRow(ctx, query, creatorID, eventID, title, category, audience))
+	room, err := scanRoom(r.pool.QueryRow(ctx, query, creatorID, eventID, title, category, audience,
+		allow(opts.AllowGifts), allow(opts.AllowComments), allow(opts.AllowShares), cover))
+	if err != nil {
+		// Pre-015 schema: cover/shares cannot persist yet.
+		query = `
+			INSERT INTO live_rooms (creator_id, event_id, title, category, audience, status,
+				allow_gifts, allow_comments)
+			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7)
+			RETURNING ` + roomColumns
+		room, err = scanRoom(r.pool.QueryRow(ctx, query, creatorID, eventID, title, category, audience,
+			allow(opts.AllowGifts), allow(opts.AllowComments)))
+		if err != nil {
+			return nil, err
+		}
+	}
+	room.AllowComments = allow(opts.AllowComments)
+	room.AllowShares = allow(opts.AllowShares)
+	if cover != nil {
+		room.CoverURL = r.imageURL(cover)
+	}
+	return room, nil
 }
 
 // FindByID fetches one room by primary key.

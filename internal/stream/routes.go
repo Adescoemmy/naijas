@@ -16,5 +16,6 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 		r.Get("/playback", h.Playback)
 		r.Post("/heartbeat", h.Heartbeat)
 		r.Post("/like", h.Like)
+		r.Delete("/like", h.Unlike)
 	})
 }

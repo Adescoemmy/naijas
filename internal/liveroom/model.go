@@ -23,20 +23,27 @@ const (
 
 // LiveRoom mirrors the core columns of live_rooms.
 type LiveRoom struct {
-	ID               uuid.UUID  `json:"id"`
-	CreatorID        uuid.UUID  `json:"creator_id"`
-	EventID          *uuid.UUID `json:"event_id"`
-	Title            string     `json:"title"`
-	Category         string     `json:"category"`
-	Audience         string     `json:"audience"`
-	Status           string     `json:"status"`
-	AllowGifts       bool       `json:"allow_gifts"`
-	StageGoalCoins   int        `json:"stage_goal_coins"`
-	StageRaisedCoins int        `json:"stage_raised_coins"`
-	ViewerCount      int        `json:"viewer_count"`
-	PeakViewerCount  int        `json:"peak_viewer_count"`
-	LikeCount        int64      `json:"like_count"`
-	PlaybackHLSURL   *string    `json:"playback_hls_url,omitempty"`
+	ID         uuid.UUID  `json:"id"`
+	CreatorID  uuid.UUID  `json:"creator_id"`
+	EventID    *uuid.UUID `json:"event_id"`
+	Title      string     `json:"title"`
+	Category   string     `json:"category"`
+	Audience   string     `json:"audience"`
+	Status     string     `json:"status"`
+	AllowGifts bool       `json:"allow_gifts"`
+	// AllowComments/AllowShares/CoverURL are the Go Live Setup toggles
+	// + Mobile Go Live cover (allow_comments 001/008, allow_shares and
+	// cover_url migration 015). Only creation/broadcast queries fill
+	// them; defaults read as allowed.
+	AllowComments    bool    `json:"allow_comments"`
+	AllowShares      bool    `json:"allow_shares"`
+	CoverURL         *string `json:"cover_url,omitempty"`
+	StageGoalCoins   int     `json:"stage_goal_coins"`
+	StageRaisedCoins int     `json:"stage_raised_coins"`
+	ViewerCount      int     `json:"viewer_count"`
+	PeakViewerCount  int     `json:"peak_viewer_count"`
+	LikeCount        int64   `json:"like_count"`
+	PlaybackHLSURL   *string `json:"playback_hls_url,omitempty"`
 	// ReplayOn is live_rooms.replay_on (migrations/003): whether the
 	// creator wants the replay kept. Only view/broadcast queries fill it.
 	ReplayOn  bool       `json:"replay_on"`
@@ -59,4 +66,9 @@ type RoomView struct {
 	PolicyAccepted bool    `json:"policy_accepted"`
 	Liked          bool    `json:"liked"`
 	Bookmarked     bool    `json:"bookmarked"`
+	// Following is whether the caller follows the room's creator
+	// (the live viewer's follow button initial state); ShareCount
+	// is live_rooms.share_count.
+	Following  bool  `json:"following"`
+	ShareCount int64 `json:"share_count"`
 }

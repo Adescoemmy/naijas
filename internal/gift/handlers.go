@@ -135,6 +135,10 @@ func (h *Handler) SendGift(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusForbidden, "gifting is disabled for this room")
 		return
 	}
+	if !h.Gifts.GiftingEnabled(ctx) {
+		httputil.Error(w, http.StatusForbidden, "virtual gifting is currently disabled on the platform")
+		return
+	}
 	if room.CreatorID == senderID {
 		httputil.Error(w, http.StatusBadRequest, "you cannot gift yourself")
 		return

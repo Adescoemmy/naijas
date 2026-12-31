@@ -108,7 +108,7 @@ func TestGoogleOAuthNotConfigured(t *testing.T) {
 func TestRefreshCookieAttributes(t *testing.T) {
 	h := &Handler{CookieSameSite: "None", CookieSecure: false, RefreshTokenTTL: time.Hour}
 	rec := httptest.NewRecorder()
-	h.setRefreshCookie(rec, "raw-token")
+	h.setRefreshCookie(rec, "raw-token", true)
 	cookie := rec.Result().Cookies()[0]
 	if !cookie.HttpOnly || cookie.Path != "/api/v1/auth" || cookie.Value != "raw-token" {
 		t.Fatalf("cookie = %+v", cookie)
@@ -120,14 +120,67 @@ func TestRefreshCookieAttributes(t *testing.T) {
 
 	h = &Handler{CookieSameSite: "bogus", RefreshTokenTTL: time.Hour}
 	rec = httptest.NewRecorder()
-	h.setRefreshCookie(rec, "raw-token")
+	h.setRefreshCookie(rec, "raw-token", true)
 	if got := rec.Result().Cookies()[0].SameSite; got != http.SameSiteLaxMode {
 		t.Fatalf("unknown SameSite should fall back to Lax, got %v", got)
 	}
 
 	rec = httptest.NewRecorder()
 	h.clearRefreshCookie(rec)
-	if got := rec.Result().Cookies()[0]; got.MaxAge >= 0 || got.Value != "" {
-		t.Fatalf("cleared cookie = %+v", got)
+	for _, got := range rec.Result().Cookies() {
+		if got.MaxAge >= 0 || got.Value != "" {
+			t.Fatalf("cleared cookie = %+v", got)
+		}
+	}
+}
+
+// "Keep me signed in": checked/absent = persistent cookie + companion,
+// unchecked = browser-session cookie (no Max-Age/Expires) so closing the
+// browser ends the session; rotation resolves the choice back from the
+// companion cookie.
+func TestRefreshCookiePersistenceChoice(t *testing.T) {
+	h := &Handler{CookieSameSite: "Lax", RefreshTokenTTL: time.Hour}
+	byName := func(rec *httptest.ResponseRecorder) map[string]*http.Cookie {
+		out := map[string]*http.Cookie{}
+		for _, c := range rec.Result().Cookies() {
+			out[c.Name] = c
+		}
+		return out
+	}
+
+	rec := httptest.NewRecorder()
+	h.setRefreshCookie(rec, "raw-token", true)
+	cookies := byName(rec)
+	if cookies[refreshCookieName].MaxAge <= 0 || cookies[refreshCookieName].Expires.IsZero() {
+		t.Fatalf("persistent refresh cookie = %+v", cookies[refreshCookieName])
+	}
+	if got := cookies[persistenceCookieName]; got == nil || got.Value != persistencePersistent || got.MaxAge <= 0 {
+		t.Fatalf("persistent companion = %+v", got)
+	}
+
+	rec = httptest.NewRecorder()
+	h.setRefreshCookie(rec, "raw-token", false)
+	cookies = byName(rec)
+	if cookies[refreshCookieName].MaxAge != 0 || !cookies[refreshCookieName].Expires.IsZero() {
+		t.Fatalf("session refresh cookie must have no Max-Age/Expires: %+v", cookies[refreshCookieName])
+	}
+	if got := cookies[persistenceCookieName]; got == nil || got.Value != persistenceSession || got.MaxAge != 0 {
+		t.Fatalf("session companion = %+v", got)
+	}
+
+	// Rotation: companion wins over the body; absent both defaults true.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: persistenceCookieName, Value: persistenceSession})
+	yes := true
+	if rememberMeForRefresh(req, &yes) {
+		t.Fatal("session companion must keep rotation session-only")
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	if !rememberMeForRefresh(req, nil) || rememberMeChoice(nil) != true {
+		t.Fatal("absent remember_me must default to persistent")
+	}
+	no := false
+	if rememberMeChoice(&no) || rememberMeForRefresh(req, &no) {
+		t.Fatal("explicit remember_me=false must be session-only")
 	}
 }

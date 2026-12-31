@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -78,6 +79,8 @@ type googleUserInfo struct {
 type googleOAuthRequest struct {
 	IDToken string `json:"id_token"`
 	Code    string `json:"code"`
+	// RememberMe is the "Keep me signed in" checkbox (see cookie.go).
+	RememberMe *bool `json:"remember_me"`
 }
 
 // ---------- Pure linking decision (unit-tested) ----------
@@ -202,6 +205,7 @@ func (h *Handler) GoogleOAuth(w http.ResponseWriter, r *http.Request) {
 		profile, err = h.exchangeGoogleCode(ctx, req.Code)
 	}
 	if err != nil {
+		log.Printf("auth: google sign-in verification failed: %v", err)
 		httputil.ErrorCode(w, http.StatusUnauthorized, "OAUTH_INVALID", "could not verify your google sign-in, please try again")
 		return
 	}
@@ -228,12 +232,12 @@ func (h *Handler) GoogleOAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deviceInfo := r.UserAgent()
-	tokens, err := h.issueSession(ctx, u, &deviceInfo)
+	tokens, err := h.issueSession(ctx, u, &deviceInfo, rememberMeChoice(req.RememberMe))
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	h.respondWithTokens(w, http.StatusOK, tokens)
+	h.respondWithTokens(w, r, http.StatusOK, tokens)
 }
 
 // resolveGoogleUser applies decideOAuthLink against the database:

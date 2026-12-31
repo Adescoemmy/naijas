@@ -35,6 +35,7 @@ type Transaction struct {
 	TxRef          string     `json:"tx_ref"`
 	UserID         *uuid.UUID `json:"user_id,omitempty"`
 	GuestEmail     *string    `json:"guest_email,omitempty"`
+	BillingEmail   string     `json:"billing_email,omitempty"`
 	Gateway        string     `json:"gateway"`
 	PaymentMethod  string     `json:"payment_method"`
 	Purpose        string     `json:"purpose"`

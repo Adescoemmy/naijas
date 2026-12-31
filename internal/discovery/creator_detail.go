@@ -25,6 +25,13 @@ type CreatorStats struct {
 	VideosCount int `json:"videos_count"` // video + replay media
 	AlbumsCount int `json:"albums_count"`
 	PostsCount  int `json:"posts_count"` // forum_posts by the creator
+	// Profile header metrics (CreatorProfile design): posts + public
+	// live sessions, forum reposts (forum share_count), all shares
+	// (forum/event/media/room share_count) and media playbacks.
+	PostsLiveSessionsCount int64 `json:"posts_live_sessions_count"`
+	RepostsCount           int64 `json:"reposts_count"`
+	SharesCount            int64 `json:"shares_count"`
+	PlaybacksCount         int64 `json:"playbacks_count"`
 }
 
 // CreatorEventSummary is one event card on the profile. ViewerCount is
@@ -180,11 +187,23 @@ func (r *Repository) loadCreatorCounts(ctx context.Context, c *CreatorDetail) er
 			  WHERE creator_id = $1 AND media_type IN ('video', 'replay')
 			    AND transcode_status = 'published' AND visibility = 'public'),
 			(SELECT COUNT(*) FROM albums WHERE creator_id = $1),
-			(SELECT COUNT(*) FROM forum_posts WHERE author_id = $1)`,
+			(SELECT COUNT(*) FROM forum_posts WHERE author_id = $1),
+			(SELECT COUNT(*) FROM forum_posts WHERE author_id = $1)
+				+ (SELECT COUNT(*) FROM live_rooms
+					WHERE creator_id = $1 AND audience = 'public'
+						AND status IN ('live', 'offline', 'ended')),
+			(SELECT COALESCE(SUM(share_count), 0) FROM forum_posts WHERE author_id = $1),
+			(SELECT COALESCE(SUM(share_count), 0) FROM forum_posts WHERE author_id = $1)
+				+ (SELECT COALESCE(SUM(share_count), 0) FROM events WHERE creator_id = $1)
+				+ (SELECT COALESCE(SUM(share_count), 0) FROM media_assets WHERE creator_id = $1)
+				+ (SELECT COALESCE(SUM(share_count), 0) FROM live_rooms WHERE creator_id = $1),
+			(SELECT COALESCE(SUM(play_count), 0) FROM media_assets WHERE creator_id = $1)`,
 		c.UserID).Scan(
 		&c.FollowingCount, &c.LiveRoomID,
 		&c.Stats.EventsCount, &c.Stats.TracksCount,
 		&c.Stats.VideosCount, &c.Stats.AlbumsCount, &c.Stats.PostsCount,
+		&c.Stats.PostsLiveSessionsCount, &c.Stats.RepostsCount,
+		&c.Stats.SharesCount, &c.Stats.PlaybacksCount,
 	)
 }
 
@@ -243,11 +262,28 @@ func (r *Repository) creatorBroadcasts(ctx context.Context, creatorID uuid.UUID)
 		LEFT JOIN creator_profiles cp ON cp.user_id = lr.creator_id
 		WHERE lr.creator_id = $1 AND lr.audience = 'public'
 		  AND lr.status IN ('live', 'offline', 'ended')
+		  AND lr.archived_at IS NULL AND lr.deleted_at IS NULL
 		ORDER BY (lr.status = 'live') DESC,
 		         COALESCE(lr.started_at, lr.created_at) DESC
 		LIMIT $2`, creatorID, creatorSectionLimit)
 	if err != nil {
-		return nil, err
+		// Pre-migration-017 schema: no archive columns yet.
+		rows, err = r.pool.Query(ctx, `
+			SELECT lr.id, lr.creator_id, lr.event_id, lr.title, lr.category,
+			       lr.status, lr.viewer_count, lr.peak_viewer_count,
+			       e.poster_url, cp.banner_url,
+			       lr.started_at, lr.ended_at, lr.created_at
+			FROM live_rooms lr
+			LEFT JOIN events e ON e.id = lr.event_id
+			LEFT JOIN creator_profiles cp ON cp.user_id = lr.creator_id
+			WHERE lr.creator_id = $1 AND lr.audience = 'public'
+			  AND lr.status IN ('live', 'offline', 'ended')
+			ORDER BY (lr.status = 'live') DESC,
+			         COALESCE(lr.started_at, lr.created_at) DESC
+			LIMIT $2`, creatorID, creatorSectionLimit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer rows.Close()
 
@@ -357,7 +393,7 @@ func (r *Repository) suggestedCreators(ctx context.Context, c *CreatorDetail) ([
 	creators := []CreatorSummary{}
 	for rows.Next() {
 		var s CreatorSummary
-		if err := rows.Scan(&s.UserID, &s.Handle, &s.StageName, &s.Category, &s.AvatarURL, &s.VerifiedBadge, &s.FollowerCount, &s.BannerURL, &s.IsLive); err != nil {
+		if err := rows.Scan(&s.UserID, &s.Handle, &s.StageName, &s.Category, &s.AvatarURL, &s.VerifiedBadge, &s.FollowerCount, &s.BannerURL, &s.IsLive, &s.Kind, &s.Activity, &s.LiveRoomID); err != nil {
 			return nil, err
 		}
 		r.resolveCreator(&s)

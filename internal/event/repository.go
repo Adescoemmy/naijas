@@ -62,18 +62,54 @@ func (r *Repository) scanEvent(row pgx.Row) (*Event, error) {
 	return &e, err
 }
 
+// ListFilter narrows the public event list. The zero value is the
+// home ranking (scheduled/starting-soon/live, waitlist first).
+type ListFilter struct {
+	Statuses []string   // empty = scheduled, starting_soon, live
+	From     *time.Time // starts_at >= From
+	To       *time.Time // starts_at < To
+	Sort     string     // "waitlist_desc" (default) or "starts_asc"
+	Limit    int
+}
+
 // ListUpcoming returns scheduled/live/starting-soon events, newest waitlist first
 // (matches idx_events_waitlist_desc — this is the "home ranking" query).
 func (r *Repository) ListUpcoming(ctx context.Context, limit int) ([]Event, error) {
+	return r.ListEvents(ctx, nil, ListFilter{Limit: limit})
+}
+
+// ListEvents is the viewer-aware public list behind GET /events and
+// GET /events/calendar: signed-in callers get joined/has_pass/
+// bookmarked per row (the waitlist button's initial state), guests
+// get false. Calendar callers pass From/To plus the ended statuses.
+func (r *Repository) ListEvents(ctx context.Context, viewerID *uuid.UUID, f ListFilter) ([]Event, error) {
+	statuses := f.Statuses
+	if len(statuses) == 0 {
+		statuses = []string{StatusScheduled, StatusStartingSoon, StatusLive}
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	orderBy := `e.waitlist_count DESC, e.starts_at ASC`
+	if f.Sort == "starts_asc" {
+		orderBy = `e.starts_at ASC, e.waitlist_count DESC`
+	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT `+eventColumnsPrefixed+`,
-			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url
+		SELECT `+eventColumnsPrefixed+`, e.share_count,
+			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			`+liveViewerCount+viewerStateColumns("$5")+`
 		FROM events e
 		JOIN users u ON u.id = e.creator_id
 		LEFT JOIN creator_profiles cp ON cp.user_id = e.creator_id
-		WHERE e.status IN ('scheduled', 'starting_soon', 'live')
-		ORDER BY e.waitlist_count DESC, e.starts_at ASC
-		LIMIT $1`, limit)
+		WHERE e.status = ANY($1)
+		  AND ($2::timestamptz IS NULL OR e.starts_at >= $2)
+		  AND ($3::timestamptz IS NULL OR e.starts_at < $3)
+		ORDER BY `+orderBy+`
+		LIMIT $4`, statuses, f.From, f.To, limit, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +136,18 @@ func (r *Repository) FindBySlug(ctx context.Context, slug string) (*Event, error
 func (r *Repository) FindByID(ctx context.Context, id uuid.UUID) (*Event, error) {
 	query := `SELECT ` + eventColumns + ` FROM events WHERE id = $1`
 	return r.scanEvent(r.pool.QueryRow(ctx, query, id))
+}
+
+// FindByIDOrSlug resolves an event reference that may be the UUID or
+// the public slug (detail/waitlist/reactions/entitlement all accept
+// either, since cards hold the id and URLs hold the slug).
+func (r *Repository) FindByIDOrSlug(ctx context.Context, ref string) (*Event, error) {
+	if id, err := uuid.Parse(ref); err == nil {
+		if e, err := r.FindByID(ctx, id); err == nil {
+			return e, nil
+		}
+	}
+	return r.FindBySlug(ctx, ref)
 }
 
 // Create inserts a new event owned by the given creator. Starts life as 'draft'.
@@ -175,13 +223,19 @@ func (r *Repository) AddTier(ctx context.Context, eventID uuid.UUID, name string
 	return id, err
 }
 
-// ListForUser returns the events a user holds a pass for — backs GET /me/events.
+// ListForUser returns the events a user holds a pass for OR is
+// waitlisted on — backs GET /me/events. has_pass / waitlisted viewer
+// flags distinguish the two so My Events can bucket them truthfully.
 func (r *Repository) ListForUser(ctx context.Context, userID uuid.UUID) ([]Event, error) {
 	query := `
-		SELECT ` + eventColumnsPrefixed + `
+		SELECT ` + eventColumnsPrefixed + `, e.share_count,
+			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			` + liveViewerCount + viewerStateColumns("$1") + `
 		FROM events e
-		JOIN event_passes ep ON ep.event_id = e.id
-		WHERE ep.user_id = $1
+		JOIN users u ON u.id = e.creator_id
+		LEFT JOIN creator_profiles cp ON cp.user_id = e.creator_id
+		WHERE EXISTS (SELECT 1 FROM event_passes ep WHERE ep.event_id = e.id AND ep.user_id = $1)
+		   OR EXISTS (SELECT 1 FROM event_waitlists ew WHERE ew.event_id = e.id AND ew.user_id = $1)
 		ORDER BY e.starts_at DESC`
 	rows, err := r.pool.Query(ctx, query, userID)
 	if err != nil {
@@ -191,7 +245,35 @@ func (r *Repository) ListForUser(ctx context.Context, userID uuid.UUID) ([]Event
 
 	events := []Event{}
 	for rows.Next() {
-		e, err := r.scanEvent(rows)
+		e, err := r.scanEventWithHost(rows)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, *e)
+	}
+	return events, rows.Err()
+}
+
+// ListWaitlistedForUser returns the events the caller is waitlisted
+// on (GET /me/waitlist), soonest first, with joined=true.
+func (r *Repository) ListWaitlistedForUser(ctx context.Context, userID uuid.UUID) ([]Event, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT `+eventColumnsPrefixed+`, e.share_count,
+			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			`+liveViewerCount+viewerStateColumns("$1")+`
+		FROM events e
+		JOIN event_waitlists w ON w.event_id = e.id
+		JOIN users u ON u.id = e.creator_id
+		LEFT JOIN creator_profiles cp ON cp.user_id = e.creator_id
+		WHERE w.user_id = $1
+		ORDER BY e.starts_at ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []Event{}
+	for rows.Next() {
+		e, err := r.scanEventWithHost(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -202,45 +284,50 @@ func (r *Repository) ListForUser(ctx context.Context, userID uuid.UUID) ([]Event
 
 // JoinWaitlist adds a user to an event's waiting list and bumps the
 // denormalized waitlist_count (used for home-ranking) in the same transaction.
-func (r *Repository) JoinWaitlist(ctx context.Context, eventID, userID uuid.UUID) error {
+func (r *Repository) JoinWaitlist(ctx context.Context, eventID, userID uuid.UUID) (count int, err error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	tag, err := tx.Exec(ctx, `INSERT INTO event_waitlists (event_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, eventID, userID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
-		return tx.Commit(ctx) // already on the waitlist — not an error, just a no-op
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE events SET waitlist_count = waitlist_count + 1 WHERE id = $1`, eventID); err != nil {
+			return 0, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE events SET waitlist_count = waitlist_count + 1 WHERE id = $1`, eventID); err != nil {
-		return err
+	// already on the waitlist is not an error — just answer the state
+	if err := tx.QueryRow(ctx, `SELECT waitlist_count FROM events WHERE id = $1`, eventID).Scan(&count); err != nil {
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	return count, tx.Commit(ctx)
 }
 
 // LeaveWaitlist removes a user from an event's waiting list and decrements the counter.
-func (r *Repository) LeaveWaitlist(ctx context.Context, eventID, userID uuid.UUID) error {
+func (r *Repository) LeaveWaitlist(ctx context.Context, eventID, userID uuid.UUID) (count int, err error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	tag, err := tx.Exec(ctx, `DELETE FROM event_waitlists WHERE event_id = $1 AND user_id = $2`, eventID, userID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
-		return tx.Commit(ctx)
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE events SET waitlist_count = GREATEST(waitlist_count - 1, 0) WHERE id = $1`, eventID); err != nil {
+			return 0, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE events SET waitlist_count = GREATEST(waitlist_count - 1, 0) WHERE id = $1`, eventID); err != nil {
-		return err
+	if err := tx.QueryRow(ctx, `SELECT waitlist_count FROM events WHERE id = $1`, eventID).Scan(&count); err != nil {
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	return count, tx.Commit(ctx)
 }
 
 // HasPass checks whether a user already holds a pass for this event —
@@ -269,13 +356,28 @@ const eventColumnsPrefixed = `
 	e.trailer_url, e.status, e.starts_at, e.ends_at, e.replay_expires_at, e.allow_gifts,
 	e.is_featured, e.waitlist_count, e.created_at, e.updated_at`
 
+// viewerStateColumns are the per-caller columns scanEventWithHost
+// expects after the host/viewer columns; param is the viewer-id
+// placeholder (NULL = guest, all false).
+func viewerStateColumns(param string) string {
+	return `,
+		(` + param + `::uuid IS NOT NULL AND EXISTS (
+			SELECT 1 FROM event_waitlists w WHERE w.event_id = e.id AND w.user_id = ` + param + `)),
+		(` + param + `::uuid IS NOT NULL AND EXISTS (
+			SELECT 1 FROM event_passes p WHERE p.event_id = e.id AND p.user_id = ` + param + `)),
+		(` + param + `::uuid IS NOT NULL AND EXISTS (
+			SELECT 1 FROM user_bookmarks bm
+			WHERE bm.target_type = 'event' AND bm.target_id = e.id AND bm.user_id = ` + param + `))`
+}
+
 func (r *Repository) scanEventWithHost(row pgx.Row) (*Event, error) {
 	var e Event
 	err := row.Scan(
 		&e.ID, &e.CreatorID, &e.Slug, &e.Title, &e.Description, &e.Category, &e.Venue, &e.PosterURL,
 		&e.TrailerURL, &e.Status, &e.StartsAt, &e.EndsAt, &e.ReplayExpiresAt, &e.AllowGifts,
-		&e.IsFeatured, &e.WaitlistCount, &e.CreatedAt, &e.UpdatedAt,
-		&e.HostName, &e.HostHandle, &e.HostAvatar,
+		&e.IsFeatured, &e.WaitlistCount, &e.CreatedAt, &e.UpdatedAt, &e.ShareCount,
+		&e.HostName, &e.HostHandle, &e.HostAvatar, &e.ViewerCount,
+		&e.Joined, &e.HasPass, &e.Bookmarked,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -285,6 +387,11 @@ func (r *Repository) scanEventWithHost(row pgx.Row) (*Event, error) {
 	}
 	return &e, err
 }
+
+// liveViewerCount is the extra SELECT column scanEventWithHost expects:
+// current viewers of the event's live room, 0 when not live.
+const liveViewerCount = `COALESCE((SELECT MAX(lr.viewer_count) FROM live_rooms lr
+			WHERE lr.event_id = e.id AND lr.status = 'live'), 0)`
 
 // HostFor fills an event's host identity (stage name preferred).
 func (r *Repository) HostFor(ctx context.Context, e *Event) {
@@ -298,9 +405,15 @@ func (r *Repository) HostFor(ctx context.Context, e *Event) {
 // DetailExtras is the per-caller/event detail add-ons: the event's room
 // (live preferred), waitlist membership and pass ownership.
 type DetailExtras struct {
-	RoomID  *uuid.UUID
-	Joined  bool
-	HasPass bool
+	RoomID     *uuid.UUID
+	Joined     bool
+	HasPass    bool
+	Bookmarked bool
+	// Entitled mirrors the stream playback gate (pass, active
+	// subscription, creator, or free event); IsFree means the event
+	// has no ticket tiers at all.
+	Entitled bool
+	IsFree   bool
 }
 
 func (r *Repository) DetailExtras(ctx context.Context, eventID uuid.UUID, viewerID *uuid.UUID) (*DetailExtras, error) {
@@ -312,8 +425,22 @@ func (r *Repository) DetailExtras(ctx context.Context, eventID uuid.UUID, viewer
 			($2::uuid IS NOT NULL AND EXISTS (
 				SELECT 1 FROM event_waitlists w WHERE w.event_id = $1 AND w.user_id = $2)),
 			($2::uuid IS NOT NULL AND EXISTS (
-				SELECT 1 FROM event_passes p WHERE p.event_id = $1 AND p.user_id = $2))`,
-		eventID, viewerID).Scan(&x.RoomID, &x.Joined, &x.HasPass)
+				SELECT 1 FROM event_passes p WHERE p.event_id = $1 AND p.user_id = $2)),
+			($2::uuid IS NOT NULL AND EXISTS (
+				SELECT 1 FROM user_bookmarks bm
+				WHERE bm.target_type = 'event' AND bm.target_id = $1 AND bm.user_id = $2)),
+			NOT EXISTS (SELECT 1 FROM event_ticket_tiers t WHERE t.event_id = $1),
+			(
+				NOT EXISTS (SELECT 1 FROM event_ticket_tiers t WHERE t.event_id = $1)
+				OR ($2::uuid IS NOT NULL AND (
+					EXISTS (SELECT 1 FROM event_passes p WHERE p.event_id = $1 AND p.user_id = $2)
+					OR EXISTS (SELECT 1 FROM events e WHERE e.id = $1 AND e.creator_id = $2)
+					OR EXISTS (SELECT 1 FROM subscriptions s
+						WHERE s.user_id = $2 AND s.status = 'active'
+						  AND s.current_period_end > now())
+				))
+			)`,
+		eventID, viewerID).Scan(&x.RoomID, &x.Joined, &x.HasPass, &x.Bookmarked, &x.IsFree, &x.Entitled)
 	return &x, err
 }
 
@@ -322,15 +449,29 @@ type ReplayView struct {
 	EventSummary
 	RoomID          *uuid.UUID `json:"room_id"`
 	ReplayExpiresAt *time.Time `json:"replay_expires_at,omitempty"`
+	// RecordingAssetID is the media_assets replay row behind the
+	// room (like/download target), null when only an HLS URL exists.
+	RecordingAssetID *uuid.UUID `json:"recording_asset_id"`
+	AssetID          *uuid.UUID `json:"asset_id"`
+	// Reaction state for the replay (filled by the handler).
+	Reaction     string `json:"reaction"`
+	Liked        bool   `json:"liked"`
+	Disliked     bool   `json:"disliked"`
+	Shared       bool   `json:"shared"`
+	LikeCount    int64  `json:"like_count"`
+	DislikeCount int64  `json:"dislike_count"`
 }
 
 // ListReplays returns ended/replay_available events still inside their
 // replay window that have a room with a recording or playback URL.
-func (r *Repository) ListReplays(ctx context.Context, limit int) ([]ReplayView, error) {
+func (r *Repository) ListReplays(ctx context.Context, viewerID *uuid.UUID, limit int) ([]ReplayView, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT `+eventColumnsPrefixed+`,
+		SELECT `+eventColumnsPrefixed+`, e.share_count,
 			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			`+liveViewerCount+viewerStateColumns("$2")+`,
 			(SELECT lr.id FROM live_rooms lr WHERE lr.event_id = e.id
+			 ORDER BY lr.created_at DESC LIMIT 1),
+			(SELECT lr.recording_asset_id FROM live_rooms lr WHERE lr.event_id = e.id
 			 ORDER BY lr.created_at DESC LIMIT 1)
 		FROM events e
 		JOIN users u ON u.id = e.creator_id
@@ -343,7 +484,7 @@ func (r *Repository) ListReplays(ctx context.Context, limit int) ([]ReplayView, 
 			WHERE lr.event_id = e.id
 			  AND (m.hls_master_url IS NOT NULL OR lr.playback_hls_url IS NOT NULL))
 		ORDER BY e.starts_at DESC
-		LIMIT $1`, limit)
+		LIMIT $1`, limit, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -351,17 +492,21 @@ func (r *Repository) ListReplays(ctx context.Context, limit int) ([]ReplayView, 
 	replays := []ReplayView{}
 	for rows.Next() {
 		var e Event
-		var roomID *uuid.UUID
+		var roomID, assetID *uuid.UUID
 		if err := rows.Scan(
 			&e.ID, &e.CreatorID, &e.Slug, &e.Title, &e.Description, &e.Category, &e.Venue, &e.PosterURL,
 			&e.TrailerURL, &e.Status, &e.StartsAt, &e.EndsAt, &e.ReplayExpiresAt, &e.AllowGifts,
-			&e.IsFeatured, &e.WaitlistCount, &e.CreatedAt, &e.UpdatedAt,
-			&e.HostName, &e.HostHandle, &e.HostAvatar, &roomID,
+			&e.IsFeatured, &e.WaitlistCount, &e.CreatedAt, &e.UpdatedAt, &e.ShareCount,
+			&e.HostName, &e.HostHandle, &e.HostAvatar, &e.ViewerCount,
+			&e.Joined, &e.HasPass, &e.Bookmarked, &roomID, &assetID,
 		); err != nil {
 			return nil, err
 		}
 		r.resolveImages(&e)
-		replays = append(replays, ReplayView{EventSummary: e.ToSummary(), RoomID: roomID, ReplayExpiresAt: e.ReplayExpiresAt})
+		replays = append(replays, ReplayView{
+			EventSummary: e.ToSummary(), RoomID: roomID, ReplayExpiresAt: e.ReplayExpiresAt,
+			RecordingAssetID: assetID, AssetID: assetID,
+		})
 	}
 	return replays, rows.Err()
 }
@@ -369,12 +514,13 @@ func (r *Repository) ListReplays(ctx context.Context, limit int) ([]ReplayView, 
 // ListAll is the admin event list: every status, newest first, with host.
 func (r *Repository) ListAll(ctx context.Context, limit int) ([]Event, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT `+eventColumnsPrefixed+`,
-			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url
+		SELECT `+eventColumnsPrefixed+`, e.share_count,
+			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			`+liveViewerCount+viewerStateColumns("$2")+`
 		FROM events e
 		JOIN users u ON u.id = e.creator_id
 		LEFT JOIN creator_profiles cp ON cp.user_id = e.creator_id
-		ORDER BY e.created_at DESC LIMIT $1`, limit)
+		ORDER BY e.created_at DESC LIMIT $1`, limit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -414,28 +560,106 @@ func (r *Repository) ListByCreator(ctx context.Context, creatorID uuid.UUID, lim
 // (artist page). ErrNotFound when there is none.
 func (r *Repository) UpcomingForCreator(ctx context.Context, creatorID uuid.UUID) (*Event, error) {
 	return r.scanEventWithHost(r.pool.QueryRow(ctx, `
-		SELECT `+eventColumnsPrefixed+`,
-			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url
+		SELECT `+eventColumnsPrefixed+`, e.share_count,
+			COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
+			`+liveViewerCount+viewerStateColumns("$2")+`
 		FROM events e
 		JOIN users u ON u.id = e.creator_id
 		LEFT JOIN creator_profiles cp ON cp.user_id = e.creator_id
 		WHERE e.creator_id = $1 AND e.status IN ('scheduled', 'starting_soon', 'live')
-		ORDER BY e.starts_at ASC LIMIT 1`, creatorID))
+		ORDER BY e.starts_at ASC LIMIT 1`, creatorID, nil))
 }
 
 // CreateFull is Create with the studio form's starts_at/poster/trailer.
 // A nil startsAt defaults to now (draft); status stays 'draft' unless a
 // valid scheduled-ish status is passed by the handler.
 func (r *Repository) CreateFull(ctx context.Context, creatorID uuid.UUID, slug, title, category, status string, description, venue, posterURL, trailerURL *string, startsAt *time.Time) (*Event, error) {
+	return r.CreateStudio(ctx, creatorID, slug, title, category, status, "", "", description, venue, posterURL, trailerURL, startsAt)
+}
+
+// CreateStudio is CreateFull plus launch_mode and the idempotency key
+// (migration 010): a retry with the same client_request_id returns
+// the event already created instead of a duplicate. The bool reports
+// whether an existing event was returned.
+func (r *Repository) CreateStudio(ctx context.Context, creatorID uuid.UUID, slug, title, category, status, launchMode, clientRequestID string, description, venue, posterURL, trailerURL *string, startsAt *time.Time) (*Event, error) {
+	e, _, err := r.CreateStudioIdempotent(ctx, creatorID, slug, title, category, status, launchMode, clientRequestID, description, venue, posterURL, trailerURL, startsAt)
+	return e, err
+}
+
+func (r *Repository) CreateStudioIdempotent(ctx context.Context, creatorID uuid.UUID, slug, title, category, status, launchMode, clientRequestID string, description, venue, posterURL, trailerURL *string, startsAt *time.Time) (*Event, bool, error) {
 	if status == "" {
 		status = StatusDraft
 	}
+	if clientRequestID != "" {
+		if existing, err := r.findByClientRequest(ctx, creatorID, clientRequestID); err == nil {
+			return existing, true, nil
+		}
+	}
 	query := `
+		INSERT INTO events (creator_id, slug, title, description, category, venue,
+			poster_url, trailer_url, status, starts_at, launch_mode, client_request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()),
+			NULLIF($11,''), NULLIF($12,''))
+		RETURNING ` + eventColumns
+	e, err := r.scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue, posterURL, trailerURL, status, startsAt, launchMode, clientRequestID))
+	if err == nil {
+		e.LaunchMode = launchMode
+		return e, false, nil
+	}
+	// Lost a race with the same idempotency key: return the winner.
+	if clientRequestID != "" {
+		if existing, findErr := r.findByClientRequest(ctx, creatorID, clientRequestID); findErr == nil {
+			return existing, true, nil
+		}
+	}
+	// Pre-migration-010 schema: original insert.
+	e, err = r.scanEvent(r.pool.QueryRow(ctx, `
 		INSERT INTO events (creator_id, slug, title, description, category, venue,
 			poster_url, trailer_url, status, starts_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()))
-		RETURNING ` + eventColumns
-	return r.scanEvent(r.pool.QueryRow(ctx, query, creatorID, slug, title, description, category, venue, posterURL, trailerURL, status, startsAt))
+		RETURNING `+eventColumns,
+		creatorID, slug, title, description, category, venue, posterURL, trailerURL, status, startsAt))
+	return e, false, err
+}
+
+func (r *Repository) findByClientRequest(ctx context.Context, creatorID uuid.UUID, clientRequestID string) (*Event, error) {
+	e, err := r.scanEvent(r.pool.QueryRow(ctx,
+		`SELECT `+eventColumns+` FROM events WHERE creator_id = $1 AND client_request_id = $2`,
+		creatorID, clientRequestID))
+	if err != nil {
+		return nil, err
+	}
+	var launchMode *string
+	_ = r.pool.QueryRow(ctx,
+		`SELECT launch_mode FROM events WHERE id = $1`, e.ID).Scan(&launchMode)
+	if launchMode != nil {
+		e.LaunchMode = *launchMode
+	}
+	return e, nil
+}
+
+// RoomIDsByEvent maps event id -> its live room id (live room first,
+// else most recent) for the studio Overview "Open Studio" action.
+func (r *Repository) RoomIDsByEvent(ctx context.Context, eventIDs []uuid.UUID) map[uuid.UUID]uuid.UUID {
+	out := map[uuid.UUID]uuid.UUID{}
+	if len(eventIDs) == 0 {
+		return out
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT DISTINCT ON (event_id) event_id, id FROM live_rooms
+		WHERE event_id = ANY($1)
+		ORDER BY event_id, (status = 'live') DESC, created_at DESC`, eventIDs)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID, roomID uuid.UUID
+		if err := rows.Scan(&eventID, &roomID); err == nil {
+			out[eventID] = roomID
+		}
+	}
+	return out
 }
 
 // EventPatch carries the optional studio edits; nil means "leave as is".

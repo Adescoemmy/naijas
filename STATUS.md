@@ -619,3 +619,47 @@ All API image fields now come from user file uploads; dead Stitch
 - **Env**: no new vars. `STORAGE_PUBLIC_BASE` now covers all images;
   `STORAGE_MAX_POSTER_BYTES` caps image kinds as documented in
   `.env.example`.
+
+## Journey 2 (2026-12-30, migration 008)
+- **Migration**: run `migrations/008_journey2.sql` (idempotent) after
+  007. Adds `event_reactions` (per-user like/dislike),
+  `event_shares` (per-user share state), `creator_blocked_users.reason`,
+  re-asserts `events.trailer_url`/share/waitlist counters and the
+  waitlist/bookmark/follow/like/moderation tables, calendar indexes,
+  and resyncs `waitlist_count`. Before it runs, reaction endpoints
+  answer `501 MIGRATION_REQUIRED` and event detail reaction state is
+  zeroed; everything else keeps working.
+- **Events**: detail/list/calendar/my-events/replays rows carry
+  `trailer_url` (always present, null when none), `joined`/`waitlisted`,
+  `has_pass`, `bookmarked`, `share_count`; detail adds `entitled`,
+  `is_free`, reaction state + counts. `GET /events/{slug}/entitlement`,
+  `GET|POST /events/{id}/reactions` (+ `POST|DELETE .../like|dislike|share|bookmark`),
+  waitlist by id-or-slug answering `{joined, waitlist_count}`,
+  `GET /events/calendar?from=&to=` and `GET /events?from=&to=&sort=&status=`.
+- **Live**: comments are public to read
+  (`GET /live-rooms/{id}/chat|comments`, `GET /events/{slug}/comments`;
+  posting `POST .../chat|comments`, `POST /events/{id}/comments` with
+  the policy/blocked/keyword gates). `POST|DELETE /live-rooms/{id}/like`
+  and `/follow` (creator follow from the viewer; room view carries
+  `liked`/`following`/`share_count`), `DELETE /streams/{id}/like`
+  (stream like is now idempotent per viewer, works on the ended room).
+- **Moderation**: delete chat message (room creator or author) at
+  `DELETE /live-rooms/{id}/chat/{msgID}` and `.../comments/{commentID}`;
+  block/unblock from the room (`POST|DELETE /live-rooms/{id}/blocked-users`,
+  `{user_id|handle, reason}` persisted); `PATCH /creator/audience/comments/{id}`
+  `{status}`; keyword filter `GET|PUT|POST|DELETE /creator/moderation-keywords`
+  answering the persisted list; creator block accepts handle + reason.
+- **Video/replay**: `POST|DELETE /videos/{id}/like` (+ `/media/...`
+  spellings, replay assets included, persisted in `saved_tracks` with
+  `like_count`/`liked` on detail/list), `GET /videos?type=replay|all`,
+  signed download `POST /videos/{id}/download` (presigned GET +
+  license; subscription, owner, or event-pass holder for a replay;
+  strict `409 DOWNLOAD_NOT_AVAILABLE` when there is no file).
+- **Checkout**: `tier_id` respected exactly (optional `event_id` must
+  own the tier, `400 TIER_EVENT_MISMATCH`); amount is the tier/plan/
+  bundle price in the chosen currency, unsupported currency or a
+  client-sent `amount_minor` that differs is rejected
+  (`CURRENCY_NOT_SUPPORTED` / `AMOUNT_MISMATCH`, no NGN fallback);
+  responses echo `purpose/currency/amount_minor/tier_id/event_id`.
+  Same rules on guest checkout. `purpose=coin_bundle` also works on
+  `POST /checkout/sessions`.

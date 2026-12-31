@@ -66,11 +66,15 @@ func (h *Handler) magicTTL() time.Duration {
 
 type checkoutRequest struct {
 	Email         string `json:"email"`
-	EventID       string `json:"event_id"`
+	EventID       string `json:"event_id"` // event UUID or slug
 	TierID        string `json:"tier_id"`
 	Currency      string `json:"currency"`       // NGN, USD or GBP
 	Gateway       string `json:"gateway"`        // paystack or flutterwave
 	PaymentMethod string `json:"payment_method"` // card (default), bank_transfer or ussd
+	// AmountMinor, when sent, must equal the tier price in the
+	// chosen currency or checkout is rejected (AMOUNT_MISMATCH).
+	AmountMinor *int `json:"amount_minor"`
+	Amount      *int `json:"amount"`
 }
 
 // checkoutResponse mirrors payment's checkout shape so the frontend
@@ -89,6 +93,10 @@ type checkoutResponse struct {
 	ExpiresAt        *time.Time `json:"expires_at"`
 	GuestEmail       string     `json:"guest_email"`
 	EventID          uuid.UUID  `json:"event_id"`
+	Purpose          string     `json:"purpose"`
+	TierID           string     `json:"tier_id"`
+	Currency         string     `json:"currency"`
+	AmountMinor      int        `json:"amount_minor"`
 }
 
 // Checkout starts an event-pass purchase with no account: email + tier in,
@@ -97,7 +105,7 @@ type checkoutResponse struct {
 // (see FulfillGuestPurchase).
 func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	var req checkoutRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -105,6 +113,10 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	if !emailRegex.MatchString(req.Email) {
 		httputil.Error(w, http.StatusBadRequest, "please provide a valid email address")
 		return
+	}
+	req.Gateway = strings.ToLower(strings.TrimSpace(req.Gateway))
+	if req.Gateway == "" {
+		req.Gateway = payment.GatewayPaystack
 	}
 	if req.Gateway != payment.GatewayPaystack && req.Gateway != payment.GatewayFlutterwave {
 		httputil.Error(w, http.StatusBadRequest, "gateway must be 'paystack' or 'flutterwave'")
@@ -118,8 +130,10 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 			req.Gateway+" payments are disabled on this deployment — please choose another payment provider")
 		return
 	}
+	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
 	if req.Currency != "NGN" && req.Currency != "USD" && req.Currency != "GBP" {
-		httputil.Error(w, http.StatusBadRequest, "currency must be NGN, USD or GBP")
+		httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+			"currency must be NGN, USD or GBP")
 		return
 	}
 	if req.PaymentMethod == "" {
@@ -132,8 +146,13 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 	eventID, err := uuid.Parse(req.EventID)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "invalid event_id")
-		return
+		// Slug spelling is accepted for the event reference.
+		ev, slugErr := h.Events.FindByIDOrSlug(r.Context(), req.EventID)
+		if slugErr != nil {
+			httputil.Error(w, http.StatusBadRequest, "invalid event_id")
+			return
+		}
+		eventID = ev.ID
 	}
 	tierID, err := uuid.Parse(req.TierID)
 	if err != nil {
@@ -150,7 +169,8 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	}
 	// The tier must belong to the event the buyer thinks they are buying.
 	if tier.EventID != eventID {
-		httputil.Error(w, http.StatusBadRequest, "ticket tier does not belong to this event")
+		httputil.ErrorCode(w, http.StatusBadRequest, "TIER_EVENT_MISMATCH",
+			"ticket tier does not belong to this event")
 		return
 	}
 
@@ -167,8 +187,22 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	// Price comes from the server-side tier record, never from the client.
 	amountMinor := tier.PriceFor(req.Currency)
 	if amountMinor <= 0 {
-		httputil.Error(w, http.StatusBadRequest, "this tier is not available in the selected currency")
+		httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+			"this tier is not available in the selected currency")
 		return
+	}
+	for _, sent := range []*int{req.AmountMinor, req.Amount} {
+		if sent != nil && *sent != amountMinor {
+			httputil.JSON(w, http.StatusBadRequest, map[string]interface{}{
+				"error":        "amount does not match the tier price in the selected currency",
+				"code":         "AMOUNT_MISMATCH",
+				"currency":     req.Currency,
+				"amount_minor": amountMinor,
+				"tier_id":      tier.ID,
+				"event_id":     eventID,
+			})
+			return
+		}
 	}
 	if err := payment.ValidateCheckoutInput(req.Email, req.Currency, amountMinor); err != nil {
 		httputil.Error(w, http.StatusBadRequest, err.Error())
@@ -197,6 +231,10 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     &expiresAt,
 		GuestEmail:    req.Email,
 		EventID:       eventID,
+		Purpose:       payment.PurposeEventPass,
+		TierID:        tier.ID.String(),
+		Currency:      req.Currency,
+		AmountMinor:   amountMinor,
 	}
 	switch req.Gateway {
 	case payment.GatewayPaystack:

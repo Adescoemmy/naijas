@@ -145,18 +145,18 @@ func Load() (*Config, error) {
 		SMTPPassword: os.Getenv("SMTP_PASSWORD"),
 		SMTPFrom:     os.Getenv("SMTP_FROM"),
 
-		AppBaseURL: getEnv("APP_BASE_URL", "http://localhost:8080"),
+		AppBaseURL: strings.TrimRight(strings.TrimSpace(getEnv("APP_BASE_URL", "http://localhost:8080")), "/"),
 
-		PaystackSecretKey: os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackSecretKey: strings.TrimSpace(os.Getenv("PAYSTACK_SECRET_KEY")),
 
 		FlutterwaveSecretKey:  os.Getenv("FLUTTERWAVE_SECRET_KEY"),
 		FlutterwaveSecretHash: os.Getenv("FLUTTERWAVE_SECRET_HASH"),
 
-		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
-		GoogleRedirectURL:  os.Getenv("GOOGLE_REDIRECT_URL"),
+		GoogleClientID:     strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		GoogleClientSecret: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
+		GoogleRedirectURL:  strings.TrimSpace(os.Getenv("GOOGLE_REDIRECT_URL")),
 
-		FrontendBaseURL: getEnv("FRONTEND_BASE_URL", "http://localhost:3000"),
+		FrontendBaseURL: strings.TrimRight(strings.TrimSpace(getEnv("FRONTEND_BASE_URL", "http://localhost:3000")), "/"),
 		CookieSameSite:  getEnv("COOKIE_SAMESITE", "Lax"),
 		CookieSecure:    os.Getenv("COOKIE_SECURE") == "true",
 

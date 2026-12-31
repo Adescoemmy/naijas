@@ -128,6 +128,7 @@ func main() {
 	log.Printf("payment gateways: paystack enabled=%v configured=%v key_mode=%s flutterwave enabled=%v configured=%v key_mode=%s",
 		paystackClient.Enabled(), paystackClient.KeyMode() != "unconfigured", paystackClient.KeyMode(),
 		flutterwaveClient.Enabled(), flutterwaveClient.KeyMode() != "unconfigured", flutterwaveClient.KeyMode())
+	log.Printf("google auth: configured=%v frontend_base_url=%s app_base_url=%s", cfg.GoogleClientID != "", cfg.FrontendBaseURL, cfg.AppBaseURL)
 	if paystackClient.Enabled() && paystackClient.KeyMode() == "unknown" {
 		log.Printf("WARNING PAYSTACK_SECRET_KEY does not start with sk_test_ or sk_live_ — check it is the secret key, not the public key")
 	}
@@ -293,6 +294,7 @@ func main() {
 		Subscriptions:  subscriptionRepo,
 		Gifts:          giftRepo,
 		Uploads:        uploadService,
+		MediaMTX:       mediaMTX,
 	}
 	uploadHandler := &upload.Handler{Service: uploadService,
 		PresignTTL: time.Duration(cfg.StoragePresignTTLMinutes) * time.Minute}

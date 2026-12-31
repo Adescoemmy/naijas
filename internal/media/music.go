@@ -182,6 +182,8 @@ func (h *Handler) TrackDetail(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		liked, likeCount = false, 0
 	}
+	asset.Liked = liked
+	asset.LikeCount = likeCount
 	if hasUser {
 		privateNoStore(w) // liked is per-user
 	} else {
@@ -460,6 +462,8 @@ func (h *Handler) MusicSearch(w http.ResponseWriter, r *http.Request) {
 
 type likeResponse struct {
 	TrackID   uuid.UUID `json:"track_id"`
+	AssetID   uuid.UUID `json:"asset_id"`
+	VideoID   uuid.UUID `json:"video_id"`
 	Liked     bool      `json:"liked"`
 	LikeCount int64     `json:"like_count"`
 }
@@ -467,18 +471,39 @@ type likeResponse struct {
 // LikeTrack backs POST /tracks/{id}/like (idempotent). Liked songs
 // are saved_tracks, the same state as POST /me/saved/{id}.
 func (h *Handler) LikeTrack(w http.ResponseWriter, r *http.Request) {
-	h.setLiked(w, r, true)
+	h.setLiked(w, r, true, TypeTrack)
 }
 
 // UnlikeTrack backs DELETE /tracks/{id}/like (idempotent).
 func (h *Handler) UnlikeTrack(w http.ResponseWriter, r *http.Request) {
-	h.setLiked(w, r, false)
+	h.setLiked(w, r, false, TypeTrack)
 }
 
-func (h *Handler) setLiked(w http.ResponseWriter, r *http.Request, like bool) {
-	trackID, err := uuid.Parse(chi.URLParam(r, "id"))
+// LikeVideo/UnlikeVideo back POST|DELETE /videos/{id}/like (and the
+// /media/videos/{id}/like spelling): replay assets like the same way,
+// persisted in saved_tracks with the count on the video detail/list.
+func (h *Handler) LikeVideo(w http.ResponseWriter, r *http.Request) {
+	h.setLiked(w, r, true, TypeVideo, TypeReplay)
+}
+
+func (h *Handler) UnlikeVideo(w http.ResponseWriter, r *http.Request) {
+	h.setLiked(w, r, false, TypeVideo, TypeReplay)
+}
+
+// LikeMedia/UnlikeMedia back POST|DELETE /media/{id}/like for any
+// asset kind.
+func (h *Handler) LikeMedia(w http.ResponseWriter, r *http.Request) {
+	h.setLiked(w, r, true, TypeTrack, TypeVideo, TypeReplay)
+}
+
+func (h *Handler) UnlikeMedia(w http.ResponseWriter, r *http.Request) {
+	h.setLiked(w, r, false, TypeTrack, TypeVideo, TypeReplay)
+}
+
+func (h *Handler) setLiked(w http.ResponseWriter, r *http.Request, like bool, wantTypes ...string) {
+	assetID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "invalid track id")
+		httputil.Error(w, http.StatusBadRequest, "invalid media id")
 		return
 	}
 	userID, ok := requireUserID(w, r)
@@ -486,30 +511,38 @@ func (h *Handler) setLiked(w http.ResponseWriter, r *http.Request, like bool) {
 		return
 	}
 	if like {
-		// Only a real, visible track can be liked; unliking never
+		// Only a real, visible asset can be liked; unliking never
 		// needs the check (removing a stale like always succeeds).
-		asset, err := h.Media.FindByID(r.Context(), trackID)
-		if err != nil || asset.MediaType != TypeTrack ||
-			!visibleForPlayback(asset, userID, true) {
-			httputil.Error(w, http.StatusNotFound, "track not found")
+		asset, err := h.Media.FindByID(r.Context(), assetID)
+		typeOK := false
+		if err == nil {
+			for _, t := range wantTypes {
+				if asset.MediaType == t {
+					typeOK = true
+				}
+			}
+		}
+		if err != nil || !typeOK || !visibleForPlayback(asset, userID, true) {
+			httputil.Error(w, http.StatusNotFound, "media not found")
 			return
 		}
-		err = h.Media.LikeTrack(r.Context(), userID, trackID)
+		err = h.Media.LikeTrack(r.Context(), userID, assetID)
 	} else {
-		err = h.Media.UnlikeTrack(r.Context(), userID, trackID)
+		err = h.Media.UnlikeTrack(r.Context(), userID, assetID)
 	}
 	if err != nil {
 		serverError(w)
 		return
 	}
-	_, likeCount, err := h.Media.LikeState(r.Context(), userID, trackID)
+	_, likeCount, err := h.Media.LikeState(r.Context(), userID, assetID)
 	if err != nil {
 		serverError(w)
 		return
 	}
 	privateNoStore(w)
 	httputil.JSON(w, http.StatusOK, likeResponse{
-		TrackID: trackID, Liked: like, LikeCount: likeCount,
+		TrackID: assetID, AssetID: assetID, VideoID: assetID,
+		Liked: like, LikeCount: likeCount,
 	})
 }
 

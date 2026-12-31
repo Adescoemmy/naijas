@@ -30,9 +30,15 @@ func RegisterRoutes(r chi.Router, h *Handler, mediaMTX *MediaMTXHandler, jwtMana
 	})
 
 	// Public room browsing (OptionalAuth so policy_accepted/liked/
-	// bookmarked can be answered for signed-in callers).
+	// bookmarked/following can be answered for signed-in callers).
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/live-rooms", h.List)
 	r.With(appmw.OptionalAuth(jwtManager)).Get("/live-rooms/{roomID}", h.Detail)
+	// Live comments are public to read; posting needs auth (below).
+	r.With(appmw.OptionalAuth(jwtManager)).Get("/live-rooms/{roomID}/chat", h.ListChat)
+	r.With(appmw.OptionalAuth(jwtManager)).Get("/live-rooms/{roomID}/comments", h.ListChat)
+	// Event comments: the event's room chat by event id/slug.
+	r.With(appmw.OptionalAuth(jwtManager)).Get("/events/{slug}/comments", h.ListEventComments)
+	r.With(appmw.RequireAuth(jwtManager)).Post("/events/{id}/comments", h.PostEventComment)
 
 	r.Route("/live-rooms/{roomID}", func(r chi.Router) {
 		r.Use(appmw.RequireAuth(jwtManager))
@@ -41,15 +47,26 @@ func RegisterRoutes(r chi.Router, h *Handler, mediaMTX *MediaMTXHandler, jwtMana
 		// enforces policy/blocked/keyword gates, and pin checks room
 		// ownership. It must not sit behind RequireCreator.
 		r.Post("/chat", h.PostChat)
-		r.Get("/chat", h.ListChat)
+		r.Post("/comments", h.PostChat)
 		r.Post("/policy-accept", h.AcceptChatPolicy)
 		r.Post("/chat/{msgID}/pin", h.PinChat)
+		r.Post("/comments/{commentID}/pin", h.PinChat)
+		// Like/unlike + follow/unfollow the creator, from the viewer.
+		r.Post("/like", h.LikeRoom)
+		r.Delete("/like", h.UnlikeRoom)
+		r.Post("/follow", h.FollowRoomCreator)
+		r.Delete("/follow", h.UnfollowRoomCreator)
+		// Moderation: delete a message (room creator or author),
+		// block/unblock a viewer (room creator; checked in handler).
+		r.Delete("/chat/{msgID}", h.DeleteComment)
+		r.Delete("/comments/{commentID}", h.DeleteComment)
+		r.Post("/blocked-users", h.BlockRoomUser)
+		r.Delete("/blocked-users/{userID}", h.UnblockRoomUser)
 
 		r.Group(func(r chi.Router) {
 			r.Use(appmw.RequireCreator(creatorRepo))
 			r.Post("/go-live", h.GoLive)
 			r.Post("/end", h.End)
-			r.Delete("/comments/{commentID}", h.DeleteComment)
 		})
 	})
 }

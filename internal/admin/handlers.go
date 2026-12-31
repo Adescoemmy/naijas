@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,13 +14,16 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/jackc/pgx/v5"
 	"naija-stream-auth/internal/creator"
 	"naija-stream-auth/internal/event"
 	"naija-stream-auth/internal/gift"
 	"naija-stream-auth/internal/httputil"
 	"naija-stream-auth/internal/liveroom"
+
 	"naija-stream-auth/internal/mailer"
 	"naija-stream-auth/internal/media"
+	"naija-stream-auth/internal/mediamtx"
 	"naija-stream-auth/internal/middleware"
 	"naija-stream-auth/internal/otp"
 	"naija-stream-auth/internal/payment"
@@ -85,6 +89,10 @@ type Handler struct {
 	// gift-icon uploads. Optional until main.go wires them.
 	Gifts   *gift.Repository
 	Uploads *upload.Service
+	// MediaMTX backs live-monitoring ingest diagnostics (publisher
+	// ready / reader count). Zero value = not configured, and the
+	// diagnostics then honestly report health as unknown.
+	MediaMTX mediamtx.Config
 }
 
 type adminLoginRequest struct {
@@ -185,7 +193,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 
 	// Same HttpOnly refresh cookie as regular auth login (24h here,
 	// matching the admin refresh token's TTL), plus the body token.
-	h.setAdminRefreshCookie(w, rawRefresh)
+	h.setAdminRefreshCookie(w, r, rawRefresh)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
 		"access_token":  accessToken,
 		"refresh_token": rawRefresh,
@@ -197,6 +205,14 @@ type overviewResponse struct {
 	TotalUsers            int `json:"total_users"`
 	PendingCreatorReviews int `json:"pending_creator_reviews"`
 	OpenModerationReports int `json:"open_moderation_reports"`
+	// Console KPI totals (Journey 7): counted in SQL, not derived
+	// from a fetched page of rows. Pointers so a failed count is
+	// absent (frontend shows a dash) instead of a fake zero.
+	ActiveSubscribers *int `json:"active_subscribers,omitempty"`
+	LiveBroadcasts    *int `json:"live_broadcasts,omitempty"`
+	EventsPublished   *int `json:"events_published,omitempty"`
+	PaymentExceptions *int `json:"payment_exceptions,omitempty"`
+	ContentReview     *int `json:"content_review,omitempty"`
 	// EngagementSeries is daily new-user signups for the last 30 days
 	// (Africa/Lagos dates, oldest first, zeros included) — real counts
 	// for the dashboard's Engagement overview chart, labelled as new
@@ -226,12 +242,40 @@ func (h *Handler) Overview(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.JSON(w, http.StatusOK, overviewResponse{
+	resp := overviewResponse{
 		TotalUsers:            totalUsers,
 		PendingCreatorReviews: len(pending),
 		OpenModerationReports: len(reports),
 		EngagementSeries:      series,
-	})
+	}
+	if pool := h.pool(); pool != nil {
+		count := func(query string) *int {
+			var n int
+			if err := pool.QueryRow(ctx, query).Scan(&n); err != nil {
+				return nil
+			}
+			return &n
+		}
+		resp.ActiveSubscribers = count(`SELECT count(DISTINCT user_id) FROM subscriptions
+			WHERE status = 'active' AND current_period_end > now()`)
+		resp.LiveBroadcasts = count(`SELECT count(*) FROM live_rooms WHERE status = 'live'`)
+		resp.EventsPublished = count(`SELECT count(*) FROM events WHERE status <> 'draft'`)
+		resp.PaymentExceptions = count(`SELECT count(*) FROM transactions
+			WHERE status IN ('pending', 'failed', 'processing')
+				AND created_at >= now() - interval '30 days'`)
+		// Held reports are still in review; pre-011 databases have no
+		// 'held' rows, so the IN list is safe either way.
+		resp.ContentReview = count(`SELECT count(*) FROM moderation_reports
+			WHERE status IN ('open', 'held')`)
+		if resp.ContentReview != nil {
+			resp.OpenModerationReports = *resp.ContentReview
+		}
+		if pendingCount := count(`SELECT count(*) FROM creator_profiles
+			WHERE kyc_status IN ('pending', 'under_review')`); pendingCount != nil {
+			resp.PendingCreatorReviews = *pendingCount
+		}
+	}
+	httputil.JSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
@@ -241,18 +285,55 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enriched := h.Users.PublicViewsFor(r.Context(), users)
+	// Journey 7 columns: pass count, hosted-event count, studio type
+	// and the verified badge, joined in one query for the page.
+	type userExtras struct {
+		passes, events int
+		studioType     *string
+		verifiedBadge  bool
+	}
+	extras := map[uuid.UUID]userExtras{}
+	if pool := h.pool(); pool != nil && len(users) > 0 {
+		ids := make([]uuid.UUID, 0, len(users))
+		for i := range users {
+			ids = append(ids, users[i].ID)
+		}
+		rows, err := pool.Query(r.Context(), `
+			SELECT u.id,
+				(SELECT count(*) FROM event_passes ep WHERE ep.user_id = u.id),
+				(SELECT count(*) FROM events e WHERE e.creator_id = u.id),
+				cp.studio_type, COALESCE(cp.verified_badge, false)
+			FROM users u
+			LEFT JOIN creator_profiles cp ON cp.user_id = u.id
+			WHERE u.id = ANY($1)`, ids)
+		if err == nil {
+			for rows.Next() {
+				var id uuid.UUID
+				var extra userExtras
+				if rows.Scan(&id, &extra.passes, &extra.events, &extra.studioType, &extra.verifiedBadge) == nil {
+					extras[id] = extra
+				}
+			}
+			rows.Close()
+		}
+	}
 	views := make([]adminUserView, 0, len(users))
 	for i := range users {
 		view, ok := enriched[users[i].ID]
 		if !ok {
 			view = users[i].ToPublicView()
 		}
+		extra := extras[users[i].ID]
 		views = append(views, adminUserView{
 			PublicView:    view,
 			Suspended:     users[i].IsSuspended(),
 			SuspendedAt:   users[i].SuspendedAt,
 			EmailVerified: users[i].IsEmailVerified(),
 			CreatedAt:     users[i].CreatedAt,
+			PassCount:     extra.passes,
+			EventCount:    extra.events,
+			StudioType:    extra.studioType,
+			VerifiedBadge: extra.verifiedBadge,
 		})
 	}
 	httputil.JSON(w, http.StatusOK, views)
@@ -330,6 +411,21 @@ func (h *Handler) ReviewCreator(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	// A decided application stays decided: no double-submit or
+	// approve-after-reject flipping the queue state.
+	if pool := h.pool(); pool != nil {
+		var current string
+		err := pool.QueryRow(ctx,
+			`SELECT kyc_status FROM creator_profiles WHERE user_id = $1`, creatorID).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			httputil.Error(w, http.StatusNotFound, "creator application not found")
+			return
+		}
+		if err == nil && current != "pending" && current != "under_review" {
+			httputil.Error(w, http.StatusConflict, "this application was already "+current)
+			return
+		}
+	}
 	if err := h.Creators.SetKYCStatus(ctx, creatorID, status, req.RejectionReason); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
@@ -365,6 +461,43 @@ func (h *Handler) TerminateStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ListModeration(w http.ResponseWriter, r *http.Request) {
+	// Open AND held reports are the queue (Journey 7): a held item
+	// stays visible with its status instead of vanishing as resolved.
+	if pool := h.pool(); pool != nil {
+		rows, err := pool.Query(r.Context(), `
+			SELECT mr.id, mr.reporter_id, mr.target_type, mr.target_id, mr.reason,
+				mr.notes, mr.status, mr.created_at,
+				COALESCE(rep.handle, ''),
+				COALESCE(e.title, lr.title, ma.title, vc.body, lcm.body, fp.body, tu.full_name, ''),
+				COALESCE(owner.handle, '')
+			FROM moderation_reports mr
+			LEFT JOIN users rep ON rep.id = mr.reporter_id
+			LEFT JOIN events e ON mr.target_type = 'event' AND e.id = mr.target_id
+			LEFT JOIN live_rooms lr ON mr.target_type = 'live_room' AND lr.id = mr.target_id
+			LEFT JOIN media_assets ma ON mr.target_type = 'media_asset' AND ma.id = mr.target_id
+			LEFT JOIN video_comments vc ON mr.target_type = 'comment' AND vc.id = mr.target_id
+			LEFT JOIN live_chat_messages lcm ON mr.target_type = 'chat_message' AND lcm.id = mr.target_id
+			LEFT JOIN forum_posts fp ON mr.target_type = 'forum_post' AND fp.id = mr.target_id
+			LEFT JOIN users tu ON mr.target_type = 'user' AND tu.id = mr.target_id
+			LEFT JOIN users owner ON owner.id = COALESCE(
+				e.creator_id, lr.creator_id, ma.creator_id, vc.user_id, lcm.user_id, fp.author_id, tu.id)
+			WHERE mr.status IN ('open', 'held')
+			ORDER BY (mr.status = 'held') DESC, mr.created_at ASC LIMIT 100`)
+		if err == nil {
+			reports := []report.Report{}
+			for rows.Next() {
+				var rep report.Report
+				if rows.Scan(&rep.ID, &rep.ReporterID, &rep.TargetType, &rep.TargetID,
+					&rep.Reason, &rep.Notes, &rep.Status, &rep.CreatedAt,
+					&rep.ReporterHandle, &rep.TargetTitle, &rep.OwnerHandle) == nil {
+					reports = append(reports, rep)
+				}
+			}
+			rows.Close()
+			httputil.JSON(w, http.StatusOK, reports)
+			return
+		}
+	}
 	reports, err := h.Reports.ListOpen(r.Context(), 100)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
@@ -377,7 +510,7 @@ func (h *Handler) ListModeration(w http.ResponseWriter, r *http.Request) {
 }
 
 type resolveModerationRequest struct {
-	Resolution string `json:"resolution"` // "warned", "removed", or "dismissed"
+	Resolution string `json:"resolution"` // "warned", "removed", "dismissed", or "held" (Hold for Review)
 	// BlockUser with resolution=removed also suspends + signs out the
 	// responsible account ("Delete & Block User" in the console).
 	BlockUser bool `json:"block_user"`
@@ -394,13 +527,39 @@ func (h *Handler) ResolveModeration(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if req.Resolution != "warned" && req.Resolution != "removed" && req.Resolution != "dismissed" {
-		httputil.Error(w, http.StatusBadRequest, "resolution must be warned, removed or dismissed")
+	if req.Resolution != "warned" && req.Resolution != "removed" && req.Resolution != "dismissed" && req.Resolution != "held" {
+		httputil.Error(w, http.StatusBadRequest, "resolution must be warned, removed, dismissed or held")
 		return
 	}
 
 	ctx := r.Context()
 	actorID, _ := ctx.Value(middleware.ContextKeyUserID).(uuid.UUID)
+	if req.Resolution == "held" {
+		// Hold for Review really holds: the report stays in the queue
+		// with status 'held' (migration 011), unresolved.
+		pool, ok := h.requirePool(w)
+		if !ok {
+			return
+		}
+		tag, err := pool.Exec(ctx, `
+			UPDATE moderation_reports
+			SET status = 'held', resolved_by = NULL, resolved_at = NULL
+			WHERE id = $1 AND status IN ('open', 'held')`, reportID)
+		if err != nil {
+			httputil.Error(w, http.StatusConflict, "holding reports needs migration 011_journey7.sql applied first")
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			httputil.Error(w, http.StatusConflict, "this report was already resolved")
+			return
+		}
+		h.audit(ctx, "admin.hold_moderation", "moderation_report", &reportID, nil)
+		httputil.JSON(w, http.StatusOK, map[string]interface{}{
+			"message": "report held for review", "resolution": "held",
+			"action_taken": "held_for_review",
+		})
+		return
+	}
 	result, err := h.Reports.ResolveWithAction(ctx, reportID, actorID, req.Resolution, req.BlockUser)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
@@ -443,7 +602,51 @@ func (h *Handler) ExportTransactions(w http.ResponseWriter, r *http.Request) {
 	if txs == nil {
 		txs = []payment.Transaction{}
 	}
-	httputil.JSON(w, http.StatusOK, txs)
+	// Journey 7: customer + item names joined so the table and the
+	// exported ledger carry real labels, not bare ids/purposes.
+	type txView struct {
+		payment.Transaction
+		UserName  string `json:"user_name,omitempty"`
+		UserEmail string `json:"user_email,omitempty"`
+		ItemTitle string `json:"item_title,omitempty"`
+	}
+	views := make([]txView, 0, len(txs))
+	names := map[uuid.UUID][3]string{}
+	if pool := h.pool(); pool != nil && len(txs) > 0 {
+		ids := make([]uuid.UUID, 0, len(txs))
+		for _, tx := range txs {
+			ids = append(ids, tx.ID)
+		}
+		rows, err := pool.Query(r.Context(), `
+			SELECT t.id, COALESCE(u.full_name, ''), COALESCE(u.email, t.guest_email, t.billing_email, ''),
+				COALESCE(e.title, p.name, cb.code, '')
+			FROM transactions t
+			LEFT JOIN users u ON u.id = t.user_id
+			LEFT JOIN events e ON t.purpose = 'event_pass'
+				AND e.id::text = t.target_id
+			LEFT JOIN subscription_plans p ON t.purpose = 'subscription'
+				AND p.code = t.target_id
+			LEFT JOIN coin_bundles cb ON t.purpose = 'coin_bundle'
+				AND cb.id::text = t.target_id
+			WHERE t.id = ANY($1)`, ids)
+		if err == nil {
+			for rows.Next() {
+				var id uuid.UUID
+				var name, email, item string
+				if rows.Scan(&id, &name, &email, &item) == nil {
+					names[id] = [3]string{name, email, item}
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, tx := range txs {
+		extra := names[tx.ID]
+		views = append(views, txView{
+			Transaction: tx, UserName: extra[0], UserEmail: extra[1], ItemTitle: extra[2],
+		})
+	}
+	httputil.JSON(w, http.StatusOK, views)
 }
 
 // writeTransactionsCSV is split out so the column shape is testable
@@ -566,6 +769,16 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	// read-only here — change them in .env and restart.
 	settings["paystack_enabled"] = json.RawMessage(strconv.FormatBool(h.Paystack.Enabled()))
 	settings["flutterwave_enabled"] = json.RawMessage(strconv.FormatBool(h.Flutterwave.Enabled()))
+	// The keyword filter has its own endpoint; keep it out of the
+	// toggle list so it never renders as a settings switch.
+	delete(settings, keywordsSettingKey)
+	delete(settings, autoHoldSettingKey)
+	// Designed Virtual Gifting row: coin gifting is live, so the
+	// honest default before the 011/015 seeds run is ON (migration
+	// 015 flips the 011 seeded false; the gift endpoint enforces it).
+	if _, ok := settings["gifting_enabled"]; !ok {
+		settings["gifting_enabled"] = json.RawMessage("true")
+	}
 	httputil.JSON(w, http.StatusOK, settings)
 }
 
@@ -578,15 +791,32 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-	actorID, _ := ctx.Value(middleware.ContextKeyUserID).(uuid.UUID)
-	for key, value := range req {
-		if err := h.Settings.Set(ctx, key, value, actorID); err != nil {
-			httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+	// Gateway switches are env-controlled and reported read-only;
+	// storing an override here would silently do nothing.
+	for _, key := range []string{"paystack_enabled", "flutterwave_enabled"} {
+		if _, present := req[key]; present {
+			httputil.Error(w, http.StatusBadRequest,
+				key+" is controlled by server configuration (environment) and cannot be changed here")
 			return
 		}
 	}
-	_ = h.Audit.LogRequest(ctx, actorID, "admin.update_settings", "platform_settings", nil, nil)
+	if len(req) == 0 {
+		httputil.Error(w, http.StatusBadRequest, "no settings to update")
+		return
+	}
+	ctx := r.Context()
+	actorID, _ := ctx.Value(middleware.ContextKeyUserID).(uuid.UUID)
+	// Atomic: every key lands or none does (Journey 7).
+	if err := h.Settings.SetMany(ctx, req, actorID); err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "settings were not saved; nothing was changed")
+		return
+	}
+	keys := make([]string, 0, len(req))
+	for key := range req {
+		keys = append(keys, key)
+	}
+	_ = h.Audit.LogRequest(ctx, actorID, "admin.update_settings", "platform_settings", nil,
+		map[string]interface{}{"keys": keys})
 	httputil.Message(w, http.StatusOK, "settings updated")
 }
 
@@ -598,12 +828,17 @@ type adminUserView struct {
 	SuspendedAt   *time.Time `json:"suspended_at,omitempty"`
 	EmailVerified bool       `json:"email_verified"`
 	CreatedAt     time.Time  `json:"created_at"`
+	// Journey 7 User Management columns.
+	PassCount     int     `json:"pass_count"`
+	EventCount    int     `json:"event_count"`
+	StudioType    *string `json:"studio_type,omitempty"`
+	VerifiedBadge bool    `json:"verified_badge"`
 }
 
 // setAdminRefreshCookie mirrors internal/auth's refresh cookie exactly
 // (name, /api/v1/auth path so /auth/refresh receives it, HttpOnly,
 // SameSite/Secure from config) with the admin session's 24h lifetime.
-func (h *Handler) setAdminRefreshCookie(w http.ResponseWriter, rawRefresh string) {
+func (h *Handler) setAdminRefreshCookie(w http.ResponseWriter, r *http.Request, rawRefresh string) {
 	sameSite := http.SameSiteLaxMode
 	switch strings.ToLower(strings.TrimSpace(h.CookieSameSite)) {
 	case "strict":
@@ -612,6 +847,22 @@ func (h *Handler) setAdminRefreshCookie(w http.ResponseWriter, rawRefresh string
 		sameSite = http.SameSiteNoneMode
 	}
 	secure := h.CookieSecure || sameSite == http.SameSiteNoneMode
+	// Plain-http LAN: browsers drop Secure cookies, so mirror
+	// internal/auth and downgrade to a storable Lax cookie there.
+	if r != nil && r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		host := r.Host
+		if hh, _, err := net.SplitHostPort(host); err == nil {
+			host = hh
+		}
+		host = strings.Trim(strings.ToLower(host), "[]")
+		ip := net.ParseIP(host)
+		if host == "localhost" || strings.HasSuffix(host, ".local") || (ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())) {
+			secure = false
+			if sameSite == http.SameSiteNoneMode {
+				sameSite = http.SameSiteLaxMode
+			}
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "refresh_token",
 		Value:    rawRefresh,

@@ -332,41 +332,67 @@ func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 type likeResponse struct {
-	LikeCount int64 `json:"like_count"`
+	LikeCount int64      `json:"like_count"`
+	Liked     bool       `json:"liked"`
+	RoomID    uuid.UUID  `json:"room_id"`
+	EventID   *uuid.UUID `json:"event_id"`
 }
 
-// Like increments a live room's like counter for the event's current room.
+// Like/Unlike back POST|DELETE /streams/{id}/like, where id is the
+// event id or the room id. Idempotent per viewer (live_room_likes):
+// liking twice counts once, unliking removes it. Works while live
+// and on the ended room afterwards (replay likes), preferring the
+// live room when the event has one.
 func (h *Handler) Like(w http.ResponseWriter, r *http.Request) {
-	eventID, err := uuid.Parse(chi.URLParam(r, "id"))
+	h.setLike(w, r, true)
+}
+
+func (h *Handler) Unlike(w http.ResponseWriter, r *http.Request) {
+	h.setLike(w, r, false)
+}
+
+func (h *Handler) setLike(w http.ResponseWriter, r *http.Request, like bool) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid event id")
 		return
 	}
-
+	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	ctx := r.Context()
-	room, err := h.Rooms.FindLiveByEventID(ctx, eventID)
+
+	// Room id first, then event id (live room preferred, else the
+	// most recent room so replay likes land somewhere real).
+	room, err := h.Rooms.FindByID(ctx, id)
 	if err != nil {
-		httputil.Error(w, http.StatusConflict, "this event is not currently live")
+		room, err = h.Rooms.FindLiveByEventID(ctx, id)
+		if err != nil {
+			if src, srcErr := h.Rooms.FindReplayByEventID(ctx, id); srcErr == nil {
+				room, err = h.Rooms.FindByID(ctx, src.RoomID)
+			}
+		}
+	}
+	if err != nil || room == nil {
+		httputil.Error(w, http.StatusNotFound, "live room not found for this event")
 		return
 	}
 
-	// Remember who liked (best-effort; needs migrations/003) so the room
-	// detail can answer liked=true for this viewer.
-	if userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID); ok {
-		_ = h.Rooms.RecordLike(ctx, userID, room.ID)
-	}
-	count, err := h.Rooms.IncrementLikeCount(ctx, room.ID)
+	count, err := h.Rooms.SetLike(ctx, userID, room.ID, like)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-
 	h.Hub.Broadcast(ws.RoomChannel(room.ID), "stream.likes", map[string]interface{}{
 		"room_id":    room.ID,
-		"event_id":   eventID,
+		"event_id":   room.EventID,
 		"like_count": count,
 	})
-	httputil.JSON(w, http.StatusOK, likeResponse{LikeCount: count})
+	httputil.JSON(w, http.StatusOK, likeResponse{
+		LikeCount: count, Liked: like, RoomID: room.ID, EventID: room.EventID,
+	})
 }
 
 // checkEntitlement is true if the user holds an event pass, has an active

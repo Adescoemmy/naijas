@@ -2,6 +2,7 @@ package creator
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -34,6 +35,19 @@ type applyRequest struct {
 	StageName string  `json:"stage_name"`
 	Category  string  `json:"category"`
 	Bio       *string `json:"bio"`
+	// Base city / social link persist separately (migration 010);
+	// city/social are the studio form's spellings.
+	BaseCity  string `json:"base_city"`
+	City      string `json:"city"`
+	SocialURL string `json:"social_url"`
+	Social    string `json:"social"`
+	// Payout destination collected at application time so the first
+	// payout does not need it re-entered. Never echoed back.
+	PayoutBankCode      string `json:"payout_bank_code"`
+	PayoutBankName      string `json:"payout_bank_name"`
+	PayoutAccountNumber string `json:"payout_account_number"`
+	PayoutAccountName   string `json:"payout_account_name"`
+	PayoutGateway       string `json:"payout_gateway"`
 }
 
 // Apply lets any logged-in viewer apply to become a creator. Sets
@@ -58,7 +72,23 @@ func (h *Handler) Apply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	if err := h.Creators.Apply(ctx, userID, req.StageName, req.Category, req.Bio); err != nil {
+	city := strings.TrimSpace(req.BaseCity)
+	if city == "" {
+		city = strings.TrimSpace(req.City)
+	}
+	social := strings.TrimSpace(req.SocialURL)
+	if social == "" {
+		social = strings.TrimSpace(req.Social)
+	}
+	if err := h.Creators.Apply(ctx, userID, ApplicationInput{
+		StageName: req.StageName, Category: req.Category, Bio: req.Bio,
+		BaseCity: city, SocialURL: social,
+		PayoutBankCode:      strings.TrimSpace(req.PayoutBankCode),
+		PayoutBankName:      strings.TrimSpace(req.PayoutBankName),
+		PayoutAccountNumber: strings.TrimSpace(req.PayoutAccountNumber),
+		PayoutAccountName:   strings.TrimSpace(req.PayoutAccountName),
+		PayoutGateway:       strings.TrimSpace(req.PayoutGateway),
+	}); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
@@ -67,7 +97,32 @@ func (h *Handler) Apply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httputil.Message(w, http.StatusCreated, "application received — pending review")
+	status, err := h.Creators.GetApplicationStatus(ctx, userID)
+	if err != nil {
+		httputil.Message(w, http.StatusCreated, "application received — pending review")
+		return
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{
+		"message":     "application received — pending review",
+		"application": status,
+	})
+}
+
+// ApplicationStatus lets any logged-in user see their own Creator Studio
+// application feedback (pending/approved/rejected/none) before the
+// RequireCreator gate would let them into the studio itself.
+func (h *Handler) ApplicationStatus(w http.ResponseWriter, r *http.Request) {
+	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	status, err := h.Creators.GetApplicationStatus(r.Context(), userID)
+	if err != nil {
+		httputil.ServerError(w, r, err)
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"application": status})
 }
 
 // Dashboard returns a minimal summary for the logged-in creator.
@@ -205,37 +260,63 @@ func (h *Handler) RequestPayout(w http.ResponseWriter, r *http.Request) {
 
 type blockUserRequest struct {
 	UserID string `json:"user_id"`
+	Handle string `json:"handle"`
+	Reason string `json:"reason"`
 }
 
+// BlockUser backs POST /creator/blocked-users {user_id|handle,
+// reason?}: persists on creator_blocked_users (the chat gate reads
+// it), answering the restricted entry.
 func (h *Handler) BlockUser(w http.ResponseWriter, r *http.Request) {
 	var req blockUserRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	blockedID, err := uuid.Parse(req.UserID)
-	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "invalid user_id")
+	ref := strings.TrimSpace(req.UserID)
+	if ref == "" {
+		ref = strings.TrimSpace(req.Handle)
+	}
+	if ref == "" {
+		httputil.Error(w, http.StatusBadRequest, "user_id or handle is required")
 		return
 	}
-
 	creatorID, _ := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
-	if err := h.Creators.BlockUser(r.Context(), creatorID, blockedID); err != nil {
+	blockedID, handle, err := h.Creators.ResolveUserRef(r.Context(), ref)
+	if err != nil {
+		httputil.Error(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if blockedID == creatorID {
+		httputil.Error(w, http.StatusBadRequest, "you cannot block yourself")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > 280 {
+		reason = reason[:280]
+	}
+	if err := h.Creators.BlockUserWithReason(r.Context(), creatorID, blockedID, reason); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.Message(w, http.StatusOK, "user blocked")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"blocked": true, "user_id": blockedID, "handle": handle, "reason": reason,
+		"restricted_users": []map[string]interface{}{{
+			"user_id": blockedID, "handle": handle, "reason": reason,
+		}},
+	})
 }
 
 type moderationKeywordsRequest struct {
 	Keywords []string `json:"keywords"`
 }
 
-// SetModerationKeywords fully replaces the creator's blocked-keyword list
-// (PUT semantics, matching the spec).
+// SetModerationKeywords fully replaces the creator's blocked-keyword
+// list (PUT semantics, matching the spec) and answers the persisted
+// list, so the studio renders exactly what the chat gate enforces.
 func (h *Handler) SetModerationKeywords(w http.ResponseWriter, r *http.Request) {
 	var req moderationKeywordsRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -245,7 +326,11 @@ func (h *Handler) SetModerationKeywords(w http.ResponseWriter, r *http.Request) 
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.Message(w, http.StatusOK, "moderation keywords updated")
+	keywords, err := h.Creators.ListModerationKeywords(r.Context(), creatorID)
+	if err != nil {
+		keywords = NormalizeKeywords(req.Keywords)
+	}
+	httputil.JSON(w, http.StatusOK, map[string][]string{"keywords": keywords})
 }
 
 type rotateStreamKeyResponse struct {

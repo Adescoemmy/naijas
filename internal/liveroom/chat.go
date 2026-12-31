@@ -66,6 +66,12 @@ func (h *Handler) PostChat(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "invalid room id")
 		return
 	}
+	h.postChat(w, r, roomID)
+}
+
+// postChat is PostChat with the room already resolved (the event
+// comments endpoint resolves event -> room first).
+func (h *Handler) postChat(w http.ResponseWriter, r *http.Request, roomID uuid.UUID) {
 
 	var req postChatRequest
 	if err := httputil.Decode(r, &req); err != nil {
@@ -200,12 +206,18 @@ func (h *Handler) AcceptChatPolicy(w http.ResponseWriter, r *http.Request) {
 // ListChat returns chat history: ?mode=all (default, chronological) or
 // ?mode=top (pinned, then super chats, then newest). ?limit= caps the
 // page (default 50, max 200).
+// ListChat is public: live comments are readable without signing in
+// (posting still requires auth + the policy/blocked/keyword gates).
 func (h *Handler) ListChat(w http.ResponseWriter, r *http.Request) {
 	roomID, err := uuid.Parse(chi.URLParam(r, "roomID"))
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid room id")
 		return
 	}
+	h.listChat(w, r, roomID)
+}
+
+func (h *Handler) listChat(w http.ResponseWriter, r *http.Request, roomID uuid.UUID) {
 
 	mode := r.URL.Query().Get("mode")
 	if mode == "" {
@@ -250,7 +262,11 @@ func (h *Handler) PinChat(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "invalid room id")
 		return
 	}
-	messageID, err := uuid.Parse(chi.URLParam(r, "msgID"))
+	rawMsgID := chi.URLParam(r, "msgID")
+	if rawMsgID == "" {
+		rawMsgID = chi.URLParam(r, "commentID")
+	}
+	messageID, err := uuid.Parse(rawMsgID)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid message id")
 		return

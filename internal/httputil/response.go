@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 )
 
@@ -15,8 +16,23 @@ func JSON(w http.ResponseWriter, status int, payload interface{}) {
 }
 
 // Error writes a consistent error shape: {"error": "message"}.
+// 5xx responses are logged so the terminal shows more than the
+// access-log line; handlers with the real error should prefer
+// ServerError, which logs the exact cause.
 func Error(w http.ResponseWriter, status int, message string) {
+	if status >= 500 {
+		log.Printf("%d %s", status, message)
+	}
 	JSON(w, status, map[string]string{"error": message})
+}
+
+// ServerError logs the exact error with method and path, then
+// answers the generic message — the client never sees internals,
+// but the backend terminal shows e.g.
+// "500 GET /api/v1/home: scan error ...".
+func ServerError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("500 %s %s: %v", r.Method, r.URL.Path, err)
+	JSON(w, http.StatusInternalServerError, map[string]string{"error": "something went wrong, please try again"})
 }
 
 // ErrorCode writes {"error": "message", "code": "SOME_CODE"} — use this for

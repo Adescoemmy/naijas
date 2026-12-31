@@ -29,12 +29,14 @@ func (b *CoinBundle) TotalCoins() int { return b.CoinAmount + b.BonusCoins }
 // PriceFor returns the minor-unit price for a given currency code.
 func (b *CoinBundle) PriceFor(currency string) int {
 	switch currency {
+	case "NGN":
+		return b.PriceNGN
 	case "USD":
 		return b.PriceUSD
 	case "GBP":
 		return b.PriceGBP
 	default:
-		return b.PriceNGN
+		return 0 // unsupported currency: checkout rejects, never NGN fallback
 	}
 }
 

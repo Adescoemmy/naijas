@@ -39,21 +39,65 @@ func (h *Handler) posterField(r *http.Request, creatorID uuid.UUID, ref, current
 
 // ---------- Public endpoints ----------
 
-// List returns upcoming/live events ordered by waitlist_count (home ranking).
-func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	limit := 20
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 100 {
-			limit = parsed
+// parseRangeTime accepts RFC3339 or a bare YYYY-MM-DD date (UTC).
+func parseRangeTime(raw string) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return &t, nil
+	}
+	t, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// listFilterFromQuery reads ?limit&sort&status&from&to shared by the
+// list and calendar endpoints. A bare-date `to` is inclusive (the
+// whole day), so it becomes the next midnight as an exclusive bound.
+func listFilterFromQuery(r *http.Request, defaultLimit int) (ListFilter, string) {
+	q := r.URL.Query()
+	f := ListFilter{Limit: defaultLimit, Sort: q.Get("sort")}
+	if f.Sort != "" && f.Sort != "waitlist_desc" && f.Sort != "starts_asc" {
+		return f, "sort must be waitlist_desc or starts_asc"
+	}
+	if raw := q.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			return f, "invalid limit"
+		}
+		f.Limit = parsed
+	}
+	if raw := q.Get("status"); raw != "" {
+		for _, st := range strings.Split(raw, ",") {
+			st = strings.TrimSpace(st)
+			if !validEventStatuses[st] || st == StatusDraft {
+				return f, "invalid status"
+			}
+			f.Statuses = append(f.Statuses, st)
 		}
 	}
-
-	events, err := h.Events.ListUpcoming(r.Context(), limit)
-	if err != nil {
-		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
-		return
+	var err error
+	if f.From, err = parseRangeTime(q.Get("from")); err != nil {
+		return f, "from must be RFC3339 or YYYY-MM-DD"
 	}
+	if f.To, err = parseRangeTime(q.Get("to")); err != nil {
+		return f, "to must be RFC3339 or YYYY-MM-DD"
+	}
+	if f.To != nil && len(strings.TrimSpace(q.Get("to"))) == 10 {
+		next := f.To.AddDate(0, 0, 1)
+		f.To = &next
+	}
+	if f.From != nil && f.To != nil && !f.To.After(*f.From) {
+		return f, "to must be after from"
+	}
+	return f, ""
+}
 
+func writeSummaries(w http.ResponseWriter, events []Event) {
 	summaries := make([]EventSummary, 0, len(events))
 	for i := range events {
 		summaries = append(summaries, events[i].ToSummary())
@@ -61,23 +105,69 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	httputil.JSON(w, http.StatusOK, summaries)
 }
 
-// Detail returns one event plus its ticket tiers, looked up by slug (a
-// UUID works too). OptionalAuth: signed-in callers also get joined /
-// has_pass; everyone gets room_id, host identity and waitlist_count.
-func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
-	slug := chi.URLParam(r, "slug")
-	ctx := r.Context()
-
-	e, err := h.Events.FindBySlug(ctx, slug)
-	if err != nil {
-		if id, parseErr := uuid.Parse(slug); parseErr == nil {
-			e, err = h.Events.FindByID(ctx, id)
-		}
-	}
-	if err != nil {
-		httputil.Error(w, http.StatusNotFound, "event not found")
+// List returns upcoming/live events ordered by waitlist_count (home
+// ranking). ?sort=starts_asc, ?status=scheduled,live, ?from=&to=
+// (RFC3339 or YYYY-MM-DD) and ?limit= narrow it. Signed-in callers
+// get joined/has_pass/bookmarked on every row.
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	f, msg := listFilterFromQuery(r, 20)
+	if msg != "" {
+		httputil.Error(w, http.StatusBadRequest, msg)
 		return
 	}
+	events, err := h.Events.ListEvents(r.Context(), viewerIDPtr(r), f)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	writeSummaries(w, events)
+}
+
+// Calendar backs GET /events/calendar?from=&to=: every public event
+// starting in the range (scheduled through replay_available, so a
+// month view can show past days too), starts_at ascending, each row
+// carrying starts_at/ends_at/status/venue/poster/trailer_url plus
+// the caller's joined/has_pass/bookmarked. Without from/to it
+// defaults to this month through the next two months (UTC).
+func (h *Handler) Calendar(w http.ResponseWriter, r *http.Request) {
+	f, msg := listFilterFromQuery(r, 200)
+	if msg != "" {
+		httputil.Error(w, http.StatusBadRequest, msg)
+		return
+	}
+	if len(f.Statuses) == 0 {
+		f.Statuses = []string{StatusScheduled, StatusStartingSoon, StatusLive,
+			StatusEnded, StatusReplayAvailable}
+	}
+	f.Sort = "starts_asc"
+	now := time.Now().UTC()
+	if f.From == nil {
+		from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		f.From = &from
+	}
+	if f.To == nil {
+		to := f.From.AddDate(0, 3, 0)
+		f.To = &to
+	}
+	events, err := h.Events.ListEvents(r.Context(), viewerIDPtr(r), f)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	writeSummaries(w, events)
+}
+
+// Detail returns one event plus its ticket tiers, looked up by slug (a
+// UUID works too). OptionalAuth: signed-in callers also get joined /
+// has_pass / entitled / bookmarked and their reaction state; everyone
+// gets room_id, host identity, waitlist_count, share_count and
+// trailer_url (null when there is no trailer).
+func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
+	e := h.resolveEvent(w, r)
+	if e == nil {
+		return
+	}
+	ctx := r.Context()
 	h.Events.HostFor(ctx, e)
 
 	tiers, err := h.Events.ListTiersForEvent(ctx, e.ID)
@@ -94,22 +184,37 @@ func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var viewerID *uuid.UUID
-	if id, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID); ok {
-		viewerID = &id
-	}
+	viewerID := viewerIDPtr(r)
 	extras, err := h.Events.DetailExtras(ctx, e.ID, viewerID)
 	if err != nil {
 		extras = &DetailExtras{}
 	}
+	e.Joined = extras.Joined
+	e.HasPass = extras.HasPass
+	e.Bookmarked = extras.Bookmarked
+
+	// Reaction state degrades to zeros before migration 008 runs;
+	// the detail itself must keep working.
+	reactions, err := h.Events.ReactionStateFor(ctx, e.ID, viewerID)
+	if err != nil {
+		reactions = &ReactionState{EventID: e.ID}
+	} else {
+		e.ShareCount = int(reactions.ShareCount)
+		e.Bookmarked = reactions.Bookmarked
+	}
 
 	httputil.JSON(w, http.StatusOK, EventDetail{
 		EventSummary:    e.ToSummary(),
-		TrailerURL:      e.TrailerURL,
 		ReplayExpiresAt: e.ReplayExpiresAt,
 		RoomID:          extras.RoomID,
-		Joined:          extras.Joined,
-		HasPass:         extras.HasPass,
+		Entitled:        extras.Entitled,
+		IsFree:          extras.IsFree,
+		Reaction:        reactions.Reaction,
+		Liked:           reactions.Liked,
+		Disliked:        reactions.Disliked,
+		Shared:          reactions.Shared,
+		LikeCount:       reactions.LikeCount,
+		DislikeCount:    reactions.DislikeCount,
 		Tiers:           tiers,
 	})
 }
@@ -117,13 +222,27 @@ func (h *Handler) Detail(w http.ResponseWriter, r *http.Request) {
 // ListReplays backs GET /replays: a bare array of ended events whose
 // replay is still watchable.
 func (h *Handler) ListReplays(w http.ResponseWriter, r *http.Request) {
-	replays, err := h.Events.ListReplays(r.Context(), 50)
+	replays, err := h.Events.ListReplays(r.Context(), viewerIDPtr(r), 50)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
 	if replays == nil {
 		replays = []ReplayView{}
+	}
+	// Replay like state rides on the event reactions; zeros before
+	// migration 008.
+	for i := range replays {
+		if st, err := h.Events.ReactionStateFor(r.Context(), replays[i].ID, viewerIDPtr(r)); err == nil {
+			replays[i].Reaction = st.Reaction
+			replays[i].Liked = st.Liked
+			replays[i].Disliked = st.Disliked
+			replays[i].Shared = st.Shared
+			replays[i].LikeCount = st.LikeCount
+			replays[i].DislikeCount = st.DislikeCount
+			replays[i].ShareCount = int(st.ShareCount)
+			replays[i].Bookmarked = st.Bookmarked
+		}
 	}
 	httputil.JSON(w, http.StatusOK, replays)
 }
@@ -147,42 +266,61 @@ func (h *Handler) MyEvents(w http.ResponseWriter, r *http.Request) {
 	httputil.JSON(w, http.StatusOK, summaries)
 }
 
-// ---------- Waitlist (any logged-in viewer) ----------
-
-func (h *Handler) JoinWaitlist(w http.ResponseWriter, r *http.Request) {
-	eventID, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "invalid event id")
-		return
-	}
+// MyWaitlist backs GET /me/waitlist: bare array of the caller's
+// waitlisted events (joined=true), for the My Events waitlist split.
+func (h *Handler) MyWaitlist(w http.ResponseWriter, r *http.Request) {
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
 	if !ok {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if err := h.Events.JoinWaitlist(r.Context(), eventID, userID); err != nil {
+	events, err := h.Events.ListWaitlistedForUser(r.Context(), userID)
+	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.Message(w, http.StatusOK, "added to waitlist")
+	writeSummaries(w, events)
+}
+
+// ---------- Waitlist (any logged-in viewer) ----------
+
+// JoinWaitlist/LeaveWaitlist accept the event id or slug and answer
+// the new state: {event_id, joined, waitlisted, waitlist_count}.
+func (h *Handler) JoinWaitlist(w http.ResponseWriter, r *http.Request) {
+	h.setWaitlist(w, r, true)
 }
 
 func (h *Handler) LeaveWaitlist(w http.ResponseWriter, r *http.Request) {
-	eventID, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "invalid event id")
-		return
-	}
+	h.setWaitlist(w, r, false)
+}
+
+func (h *Handler) setWaitlist(w http.ResponseWriter, r *http.Request, join bool) {
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
 	if !ok {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if err := h.Events.LeaveWaitlist(r.Context(), eventID, userID); err != nil {
+	e := h.resolveEvent(w, r)
+	if e == nil {
+		return
+	}
+	var count int
+	var err error
+	if join {
+		count, err = h.Events.JoinWaitlist(r.Context(), e.ID, userID)
+	} else {
+		count, err = h.Events.LeaveWaitlist(r.Context(), e.ID, userID)
+	}
+	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.Message(w, http.StatusOK, "removed from waitlist")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"event_id":       e.ID,
+		"joined":         join,
+		"waitlisted":     join,
+		"waitlist_count": count,
+	})
 }
 
 // ---------- Creator-only endpoints (mount behind RequireAuth + RequireRole) ----------
@@ -197,7 +335,9 @@ type createEventRequest struct {
 	PosterObjectKey *string    `json:"poster_object_key"`
 	TrailerURL      *string    `json:"trailer_url"`
 	StartsAt        *time.Time `json:"starts_at"`
-	Status          string     `json:"status"` // draft (default) or scheduled
+	Status          string     `json:"status"`            // draft (default) or scheduled
+	LaunchMode      string     `json:"launch_mode"`       // schedule or live
+	ClientRequestID string     `json:"client_request_id"` // idempotency key
 }
 
 // Create lets a creator create an event from the studio form, including
@@ -219,6 +359,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "status must be draft or scheduled")
 		return
 	}
+	if req.LaunchMode != "" && req.LaunchMode != "schedule" && req.LaunchMode != "live" {
+		httputil.Error(w, http.StatusBadRequest, "launch_mode must be schedule or live")
+		return
+	}
+	// Launching immediately schedules the event for now; the room
+	// itself goes live from Go Live Setup.
+	if req.Status == "" && req.LaunchMode == "live" {
+		req.Status = StatusScheduled
+	}
 	if req.Slug == "" {
 		req.Slug = slugify(req.Title) + "-" + uuid.NewString()[:8]
 	}
@@ -239,14 +388,19 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	req.PosterURL = poster
 
-	e, err := h.Events.CreateFull(r.Context(), creatorID, req.Slug, req.Title, req.Category, req.Status,
+	e, existing, err := h.Events.CreateStudioIdempotent(r.Context(), creatorID, req.Slug, req.Title, req.Category, req.Status,
+		req.LaunchMode, strings.TrimSpace(req.ClientRequestID),
 		req.Description, req.Venue, req.PosterURL, req.TrailerURL, req.StartsAt)
 	if err != nil {
 		httputil.Error(w, http.StatusConflict, "an event with that slug may already exist")
 		return
 	}
 	h.Events.HostFor(r.Context(), e)
-	httputil.JSON(w, http.StatusCreated, e.ToSummary())
+	status := http.StatusCreated
+	if existing {
+		status = http.StatusOK
+	}
+	httputil.JSON(w, status, e.ToSummary())
 }
 
 // slugify lowercases and dashes a title for use in a generated slug.
@@ -285,9 +439,18 @@ func (h *Handler) ListOwn(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
+	ids := make([]uuid.UUID, len(events))
+	for i := range events {
+		ids[i] = events[i].ID
+	}
+	roomIDs := h.Events.RoomIDsByEvent(r.Context(), ids)
 	summaries := make([]EventSummary, 0, len(events))
 	for i := range events {
-		summaries = append(summaries, events[i].ToSummary())
+		summary := events[i].ToSummary()
+		if roomID, ok := roomIDs[events[i].ID]; ok {
+			summary.RoomID = &roomID
+		}
+		summaries = append(summaries, summary)
 	}
 	httputil.JSON(w, http.StatusOK, summaries)
 }

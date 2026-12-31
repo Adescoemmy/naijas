@@ -20,7 +20,9 @@ func TestNormalizeStudioWording(t *testing.T) {
 	if v, ok := NormalizeAccess(""); !ok || v != "public" {
 		t.Errorf("empty access -> %q %v", v, ok)
 	}
-	if v, ok := NormalizeContentStatus("draft"); !ok || v != "uploading" {
+	// Journey 6: draft is a real status (migration 010); pre-010
+	// inserts fall back to uploading inside CreateContent.
+	if v, ok := NormalizeContentStatus("draft"); !ok || v != "draft" {
 		t.Errorf("draft -> %q %v", v, ok)
 	}
 	if _, ok := NormalizeContentStatus("archived"); ok {

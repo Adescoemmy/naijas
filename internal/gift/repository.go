@@ -184,3 +184,18 @@ func (r *Repository) UpsertGift(ctx context.Context, code string, p GiftPatch) (
 	item.IconURL = r.imageURL(&storedIcon)
 	return &item, nil
 }
+
+// GiftingEnabled reads the Platform Settings virtual-gifting switch
+// (admin console). Missing row/table = enabled: gifting shipped live
+// before the toggle was enforced (migration 015 flips the seeded
+// false to true), so only an explicit false stops new gifts.
+func (r *Repository) GiftingEnabled(ctx context.Context) bool {
+	var enabled bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE((value_json)::boolean, true)
+		FROM platform_settings WHERE key = 'gifting_enabled'`).Scan(&enabled)
+	if err != nil {
+		return true
+	}
+	return enabled
+}

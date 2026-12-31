@@ -229,5 +229,21 @@ func (r *Repository) ModerationKeywords(ctx context.Context, creatorID uuid.UUID
 		}
 		keywords = append(keywords, kw)
 	}
-	return keywords, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Admin Console global keyword filter (Content Moderation):
+	// platform_settings moderation_keywords apply in every room while
+	// keyword_auto_hold is on. Best-effort — a missing settings row
+	// (pre-migration-011) just means no global list yet.
+	var global []string
+	var autoHold bool
+	if err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE((SELECT value_json FROM platform_settings
+			WHERE key = 'moderation_keywords'), '[]'::jsonb),
+			COALESCE((SELECT (value_json)::boolean FROM platform_settings
+			WHERE key = 'keyword_auto_hold'), true)`).Scan(&global, &autoHold); err == nil && autoHold {
+		keywords = append(keywords, global...)
+	}
+	return keywords, nil
 }

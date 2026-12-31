@@ -2,8 +2,11 @@ package payment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,6 +53,45 @@ func (r *Repository) Create(ctx context.Context, txRef string, userID uuid.UUID,
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
 		RETURNING ` + txColumns
 	return scanTx(r.pool.QueryRow(ctx, query, txRef, userID, gateway, method, purpose, targetID, currency, amountMinor, expiresAt))
+}
+
+// SetBillingEmail persists the checkout billing email on the
+// transaction (transactions.billing_email, migrations/009). Before
+// 009 runs it falls back to gateway_payload so the email the payer
+// typed is never silently dropped.
+func (r *Repository) SetBillingEmail(ctx context.Context, txRef, email string) error {
+	if email == "" {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx, `UPDATE transactions SET billing_email = $2, updated_at = now() WHERE tx_ref = $1`, txRef, email)
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42703" {
+		raw, _ := json.Marshal(map[string]string{"billing_email": email})
+		_, err = r.pool.Exec(ctx, `UPDATE transactions SET gateway_payload = COALESCE(gateway_payload, '{}'::jsonb) || $2::jsonb, updated_at = now() WHERE tx_ref = $1`, txRef, raw)
+	}
+	return err
+}
+
+// BillingEmail reads back the persisted billing email ("" when none).
+func (r *Repository) BillingEmail(ctx context.Context, txRef string) string {
+	var email *string
+	err := r.pool.QueryRow(ctx, `SELECT billing_email FROM transactions WHERE tx_ref = $1`, txRef).Scan(&email)
+	if err == nil && email != nil {
+		return *email
+	}
+	var payload []byte
+	if err := r.pool.QueryRow(ctx, `SELECT gateway_payload FROM transactions WHERE tx_ref = $1`, txRef).Scan(&payload); err == nil && len(payload) > 0 {
+		var decoded map[string]interface{}
+		if json.Unmarshal(payload, &decoded) == nil {
+			if value, ok := decoded["billing_email"].(string); ok {
+				return value
+			}
+		}
+	}
+	return ""
 }
 
 // FindByID looks up a transaction by primary key (the admin console

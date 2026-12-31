@@ -15,5 +15,6 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 	r.Group(func(r chi.Router) {
 		r.Use(appmw.RequireAuth(jwtManager))
 		r.Get("/me/stream-wallet", h.Balance)
+		r.Get("/me/stream-wallet/history", h.History)
 	})
 }

@@ -49,6 +49,17 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 		// Liked songs (saved_tracks, same state as /me/saved).
 		r.Post("/tracks/{id}/like", h.LikeTrack)
 		r.Delete("/tracks/{id}/like", h.UnlikeTrack)
+		// Video/replay likes (saved_tracks, count on detail/list)
+		// and the strict signed download.
+		r.Post("/videos/{id}/like", h.LikeVideo)
+		r.Delete("/videos/{id}/like", h.UnlikeVideo)
+		r.Post("/media/videos/{id}/like", h.LikeVideo)
+		r.Delete("/media/videos/{id}/like", h.UnlikeVideo)
+		r.Post("/media/{id}/like", h.LikeMedia)
+		r.Delete("/media/{id}/like", h.UnlikeMedia)
+		r.Post("/videos/{id}/download", h.DownloadVideo)
+		r.Post("/media/videos/{id}/download", h.DownloadVideo)
+		r.Post("/media/{id}/download", h.DownloadVideo)
 		r.Get("/me/liked-songs", h.LikedSongs)
 		r.Get("/me/recently-played", h.RecentlyPlayed)
 		r.Get("/me/playlists", h.MyPlaylists)
@@ -62,6 +73,7 @@ func RegisterRoutes(r chi.Router, h *Handler, jwtManager *token.JWTManager) {
 		r.Post("/me/saved/{id}", h.ToggleSaved)
 		r.Get("/me/history", h.ListHistory)
 		r.Delete("/me/history", h.ClearHistory)
+		r.Delete("/me/history/{id}", h.DeleteHistoryItem)
 		r.Post("/downloads/license", h.IssueDownloadLicense)
 	})
 }

@@ -91,6 +91,9 @@ type registerRequest struct {
 type verifyEmailRequest struct {
 	Email string `json:"email"`
 	Code  string `json:"otp_code"`
+	// RememberMe carries the "Keep me signed in" choice made on the
+	// sign-up/sign-in screen; absent means persistent (see cookie.go).
+	RememberMe *bool `json:"remember_me"`
 }
 
 type loginRequest struct {
@@ -99,6 +102,9 @@ type loginRequest struct {
 	// OTPCode is the email second-factor code, sent on the retry after
 	// a {mfa_required: true} response (accounts with 2FA enabled).
 	OTPCode string `json:"otp_code"`
+	// RememberMe is the "Keep me signed in" checkbox: false issues a
+	// browser-session refresh cookie, true/absent a persistent one.
+	RememberMe *bool `json:"remember_me"`
 }
 
 // loginSecondFactor decides the 2FA step once the password has
@@ -134,12 +140,18 @@ type resetPasswordRequest struct {
 
 type refreshRequest struct {
 	RefreshToken string `json:"refresh_token"`
+	// RememberMe lets the frontend restate its stored persistence
+	// choice; the companion cookie still wins when present.
+	RememberMe *bool `json:"remember_me"`
 }
 
 type authTokens struct {
 	AccessToken  string          `json:"access_token"`
 	RefreshToken string          `json:"refresh_token"`
 	User         user.PublicView `json:"user"`
+	// rememberMe decides persistent vs browser-session refresh cookie
+	// in respondWithTokens; never serialised.
+	rememberMe bool
 }
 
 // ---------- 1. Register ----------
@@ -249,12 +261,12 @@ func (h *Handler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verified — log them straight in so they don't need a second step.
-	tokens, err := h.issueSession(ctx, u, nil)
+	tokens, err := h.issueSession(ctx, u, nil, rememberMeChoice(req.RememberMe))
 	if err != nil {
 		httputil.Message(w, http.StatusOK, "email verified — please log in")
 		return
 	}
-	h.respondWithTokens(w, http.StatusOK, tokens)
+	h.respondWithTokens(w, r, http.StatusOK, tokens)
 }
 
 // ---------- 3. Login ----------
@@ -329,13 +341,13 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 
 	h.auditLog(ctx, u.ID, "auth.login", nil)
 	deviceInfo := r.UserAgent()
-	tokens, err := h.issueSession(ctx, u, &deviceInfo)
+	tokens, err := h.issueSession(ctx, u, &deviceInfo, rememberMeChoice(req.RememberMe))
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
 
-	h.respondWithTokens(w, http.StatusOK, tokens)
+	h.respondWithTokens(w, r, http.StatusOK, tokens)
 }
 
 // ---------- Refresh ----------
@@ -365,7 +377,7 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 
 	existing, err := h.RefreshTokens.FindByHash(ctx, tokenHash)
 	if err != nil {
-		h.clearRefreshCookie(w)
+		h.clearRefreshCookieFor(w, r)
 		httputil.Error(w, http.StatusUnauthorized, "invalid refresh token")
 		return
 	}
@@ -375,11 +387,11 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		// Reuse of a revoked token — treat as compromised and kill the whole family.
 		_ = h.RefreshTokens.RevokeFamily(ctx, existing.FamilyID)
 		h.auditLog(ctx, existing.UserID, "auth.refresh_reuse_detected", nil)
-		h.clearRefreshCookie(w)
+		h.clearRefreshCookieFor(w, r)
 		httputil.Error(w, http.StatusUnauthorized, "session invalidated, please log in again")
 		return
 	case refreshExpired:
-		h.clearRefreshCookie(w)
+		h.clearRefreshCookieFor(w, r)
 		httputil.Error(w, http.StatusUnauthorized, "refresh token expired, please log in again")
 		return
 	}
@@ -392,7 +404,7 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	if u.IsSuspended() {
 		// Suspension must end live sessions too, not just block login.
 		_ = h.RefreshTokens.RevokeFamily(ctx, existing.FamilyID)
-		h.clearRefreshCookie(w)
+		h.clearRefreshCookieFor(w, r)
 		httputil.Error(w, http.StatusForbidden, "this account has been suspended")
 		return
 	}
@@ -408,7 +420,7 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	if !claimed {
 		_ = h.RefreshTokens.RevokeFamily(ctx, existing.FamilyID)
 		h.auditLog(ctx, existing.UserID, "auth.refresh_reuse_detected", map[string]interface{}{"reason": "concurrent_use"})
-		h.clearRefreshCookie(w)
+		h.clearRefreshCookieFor(w, r)
 		httputil.Error(w, http.StatusUnauthorized, "session invalidated, please log in again")
 		return
 	}
@@ -431,10 +443,12 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.respondWithTokens(w, http.StatusOK, &authTokens{
+	h.respondWithTokens(w, r, http.StatusOK, &authTokens{
 		AccessToken:  accessToken,
 		RefreshToken: rawRefresh,
 		User:         h.Users.PublicViewFor(ctx, u),
+		// Rotation keeps the original "Keep me signed in" choice.
+		rememberMe: rememberMeForRefresh(r, req.RememberMe),
 	})
 }
 
@@ -560,7 +574,7 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Always respond success — an already-invalid token is still "logged out".
-	h.clearRefreshCookie(w)
+	h.clearRefreshCookieFor(w, r)
 	httputil.Message(w, http.StatusOK, "logged out")
 }
 
@@ -771,8 +785,9 @@ func (h *Handler) checkAndConsumeOTP(ctx context.Context, userID uuid.UUID, purp
 }
 
 // issueSession creates a brand-new login session: new family_id, access
-// token, and refresh token.
-func (h *Handler) issueSession(ctx context.Context, u *user.User, deviceInfo *string) (*authTokens, error) {
+// token, and refresh token. remember carries the "Keep me signed in"
+// choice through to the refresh cookie (see cookie.go).
+func (h *Handler) issueSession(ctx context.Context, u *user.User, deviceInfo *string, remember bool) (*authTokens, error) {
 	accessToken, err := h.JWT.GenerateAccessToken(u.ID, u.Role)
 	if err != nil {
 		return nil, err
@@ -792,6 +807,7 @@ func (h *Handler) issueSession(ctx context.Context, u *user.User, deviceInfo *st
 		AccessToken:  accessToken,
 		RefreshToken: rawRefresh,
 		User:         h.Users.PublicViewFor(ctx, u),
+		rememberMe:   remember,
 	}, nil
 }
 
@@ -799,8 +815,8 @@ func (h *Handler) issueSession(ctx context.Context, u *user.User, deviceInfo *st
 // endpoint (login, verify-email, Google OAuth, refresh): it sets the
 // HttpOnly refresh cookie AND keeps refresh_token in the JSON body, so
 // browser and non-browser clients both keep working.
-func (h *Handler) respondWithTokens(w http.ResponseWriter, status int, tokens *authTokens) {
-	h.setRefreshCookie(w, tokens.RefreshToken)
+func (h *Handler) respondWithTokens(w http.ResponseWriter, r *http.Request, status int, tokens *authTokens) {
+	h.setRefreshCookieFor(w, r, tokens.RefreshToken, tokens.rememberMe)
 	httputil.JSON(w, status, tokens)
 }
 

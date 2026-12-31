@@ -24,8 +24,20 @@ type CreatorSummary struct {
 	FollowerCount int       `json:"follower_count"`
 	BannerURL     *string   `json:"banner_url,omitempty"`
 	// IsLive: the creator has a public live room right now.
-	IsLive bool    `json:"is_live"`
-	Rank   float64 `json:"rank,omitempty"` // search relevance; 0 outside search
+	IsLive bool `json:"is_live"`
+	// Followed is whether the (OptionalAuth) caller follows this creator;
+	// false for guests and where the viewer is unknown (search/home).
+	Followed bool `json:"followed"`
+
+	// Kind is 'artist' when the creator has published tracks/albums,
+	// else 'creator' — derived from real content, never the category
+	// label alone (a comedy creator in a music category stays creator).
+	Kind string `json:"kind"`
+	// Activity is the designed card line: streaming now / latest
+	// single / new album / upcoming event, empty when none exists.
+	Activity   string     `json:"activity,omitempty"`
+	LiveRoomID *uuid.UUID `json:"live_room_id"`
+	Rank       float64    `json:"rank,omitempty"` // search relevance; 0 outside search
 }
 
 // CreatorDetail is GET /creators/{handle}: the profile fields plus the
@@ -40,10 +52,9 @@ type CreatorDetail struct {
 	// FollowingCount is how many creators this creator follows
 	// (creator_follows rows where they are the follower).
 	FollowingCount int `json:"following_count"`
-	// LiveRoomID points at the creator's current public live room (the
-	// embedded IsLive mirrors it); null when they are not live.
-	LiveRoomID *uuid.UUID   `json:"live_room_id"`
-	Stats      CreatorStats `json:"stats"`
+	// LiveRoomID (embedded CreatorSummary) points at the creator's
+	// current public live room; null when they are not live.
+	Stats CreatorStats `json:"stats"`
 	// Content sections; always JSON arrays ([] when empty, never null).
 	Events     []CreatorEventSummary `json:"events"`
 	Broadcasts []CreatorBroadcast    `json:"broadcasts"`
@@ -114,16 +125,35 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 const creatorColumns = `u.id, u.handle, cp.stage_name, cp.category, u.avatar_url, cp.verified_badge, cp.follower_count, cp.banner_url,
-	EXISTS (SELECT 1 FROM live_rooms lr WHERE lr.creator_id = u.id AND lr.status = 'live' AND lr.audience = 'public')`
+	EXISTS (SELECT 1 FROM live_rooms lr WHERE lr.creator_id = u.id AND lr.status = 'live' AND lr.audience = 'public'),
+	CASE WHEN EXISTS (SELECT 1 FROM media_assets ma WHERE ma.creator_id = u.id AND ma.media_type = 'track' AND ma.transcode_status = 'published')
+		OR EXISTS (SELECT 1 FROM albums al WHERE al.creator_id = u.id) THEN 'artist' ELSE 'creator' END,
+	COALESCE(
+		(SELECT 'Streaming now: ' || lr.title FROM live_rooms lr WHERE lr.creator_id = u.id AND lr.status = 'live' AND lr.audience = 'public' ORDER BY lr.created_at DESC LIMIT 1),
+		(SELECT 'Latest single: ' || ma.title FROM media_assets ma WHERE ma.creator_id = u.id AND ma.media_type = 'track' AND ma.transcode_status = 'published' ORDER BY ma.created_at DESC LIMIT 1),
+		(SELECT 'New album: ' || al.title FROM albums al WHERE al.creator_id = u.id ORDER BY al.created_at DESC LIMIT 1),
+		(SELECT 'Upcoming event: ' || e.title FROM events e WHERE e.creator_id = u.id AND e.status IN ('scheduled','starting_soon') AND e.starts_at > now() ORDER BY e.starts_at ASC LIMIT 1),
+		''),
+	(SELECT lr.id FROM live_rooms lr WHERE lr.creator_id = u.id AND lr.status = 'live' AND lr.audience = 'public' ORDER BY lr.created_at DESC LIMIT 1)`
 
 // ListCreators returns approved creators, most-followed first.
 func (r *Repository) ListCreators(ctx context.Context, limit int) ([]CreatorSummary, error) {
+	return r.ListCreatorsForViewer(ctx, nil, limit)
+}
+
+// ListCreatorsForViewer is ListCreators with each row's followed flag
+// answered for the signed-in caller (nil viewer = guest, all false),
+// so the creator directory hydrates Follow/Following on first paint.
+func (r *Repository) ListCreatorsForViewer(ctx context.Context, viewerID *uuid.UUID, limit int) ([]CreatorSummary, error) {
 	query := `
-		SELECT ` + creatorColumns + `
+		SELECT ` + creatorColumns + `,
+			($2::uuid IS NOT NULL AND EXISTS (
+				SELECT 1 FROM creator_follows cf
+				WHERE cf.creator_id = u.id AND cf.follower_id = $2))
 		FROM creator_profiles cp JOIN users u ON u.id = cp.user_id
 		WHERE cp.kyc_status = 'approved'
 		ORDER BY cp.follower_count DESC LIMIT $1`
-	rows, err := r.pool.Query(ctx, query, limit)
+	rows, err := r.pool.Query(ctx, query, limit, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +162,7 @@ func (r *Repository) ListCreators(ctx context.Context, limit int) ([]CreatorSumm
 	creators := []CreatorSummary{}
 	for rows.Next() {
 		var c CreatorSummary
-		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive); err != nil {
+		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive, &c.Kind, &c.Activity, &c.LiveRoomID, &c.Followed); err != nil {
 			return nil, err
 		}
 		r.resolveCreator(&c)
@@ -154,7 +184,7 @@ func (r *Repository) FindCreatorByHandle(ctx context.Context, handle string) (*C
 	var c CreatorDetail
 	err := r.pool.QueryRow(ctx, query, handle).Scan(
 		&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount,
-		&c.BannerURL, &c.IsLive, &c.Bio,
+		&c.BannerURL, &c.IsLive, &c.Kind, &c.Activity, &c.LiveRoomID, &c.Bio,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -172,47 +202,68 @@ func (r *Repository) FindCreatorByHandle(ctx context.Context, handle string) (*C
 }
 
 // Follow records a follow and bumps the creator's denormalized follower_count.
-func (r *Repository) Follow(ctx context.Context, followerID, creatorID uuid.UUID) error {
+var ErrSelfFollow = errors.New("discovery: cannot follow yourself")
+
+// ResolveCreatorRef turns a creator id or handle into the user id
+// (the live viewer and creator cards may hold either).
+func (r *Repository) ResolveCreatorRef(ctx context.Context, ref string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT id FROM users
+		WHERE id::text = $1 OR lower(handle::text) = lower($1) LIMIT 1`, ref).Scan(&id)
+	if err != nil {
+		return uuid.Nil, ErrNotFound
+	}
+	return id, nil
+}
+
+func (r *Repository) Follow(ctx context.Context, followerID, creatorID uuid.UUID) (int64, error) {
 	if followerID == creatorID {
-		return errors.New("discovery: cannot follow yourself")
+		return 0, ErrSelfFollow
 	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	tag, err := tx.Exec(ctx, `INSERT INTO creator_follows (follower_id, creator_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, followerID, creatorID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
-		return tx.Commit(ctx)
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE creator_profiles SET follower_count = follower_count + 1 WHERE user_id = $1`, creatorID); err != nil {
+			return 0, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE creator_profiles SET follower_count = follower_count + 1 WHERE user_id = $1`, creatorID); err != nil {
-		return err
+	var count int64
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM creator_follows WHERE creator_id = $1`, creatorID).Scan(&count); err != nil {
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	return count, tx.Commit(ctx)
 }
 
-func (r *Repository) Unfollow(ctx context.Context, followerID, creatorID uuid.UUID) error {
+func (r *Repository) Unfollow(ctx context.Context, followerID, creatorID uuid.UUID) (int64, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	tag, err := tx.Exec(ctx, `DELETE FROM creator_follows WHERE follower_id = $1 AND creator_id = $2`, followerID, creatorID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
-		return tx.Commit(ctx)
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE creator_profiles SET follower_count = GREATEST(follower_count - 1, 0) WHERE user_id = $1`, creatorID); err != nil {
+			return 0, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE creator_profiles SET follower_count = GREATEST(follower_count - 1, 0) WHERE user_id = $1`, creatorID); err != nil {
-		return err
+	var count int64
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM creator_follows WHERE creator_id = $1`, creatorID).Scan(&count); err != nil {
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	return count, tx.Commit(ctx)
 }
 
 // WeeklyCharts returns the spec's 4 charts, top 10 each. Music and
@@ -353,7 +404,7 @@ func (r *Repository) Search(ctx context.Context, q string) (*SearchResults, erro
 	}
 	for creatorRows.Next() {
 		var c CreatorSummary
-		if err := creatorRows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive, &c.Rank); err != nil {
+		if err := creatorRows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive, &c.Kind, &c.Activity, &c.LiveRoomID, &c.Rank); err != nil {
 			creatorRows.Close()
 			return nil, err
 		}
@@ -397,16 +448,49 @@ func (r *Repository) Search(ctx context.Context, q string) (*SearchResults, erro
 // IncrementShareCount bumps share_count for any shareable entity
 // (columns added in migrations/002_completion.sql).
 func (r *Repository) IncrementShareCount(ctx context.Context, entityType string, id uuid.UUID) error {
+	_, err := r.Share(ctx, uuid.Nil, entityType, id)
+	return err
+}
+
+// Share bumps an entity's share_count and returns the new total.
+// Event shares are recorded per user (event_shares, migration 008)
+// so the share button state and the count stay in sync: a repeat
+// share by the same viewer returns the count without moving it.
+// ErrNotFound when the entity does not exist.
+func (r *Repository) Share(ctx context.Context, userID uuid.UUID, entityType string, id uuid.UUID) (int64, error) {
 	tables := map[string]string{
 		"event": "events", "live_room": "live_rooms",
 		"media_asset": "media_assets", "forum_post": "forum_posts",
 	}
 	table, ok := tables[entityType]
 	if !ok {
-		return nil
+		return 0, ErrNotFound
 	}
-	_, err := r.pool.Exec(ctx, "UPDATE "+table+" SET share_count = share_count + 1 WHERE id = $1", id)
-	return err
+	if entityType == "event" && userID != uuid.Nil {
+		tag, err := r.pool.Exec(ctx, `
+			INSERT INTO event_shares (user_id, event_id) VALUES ($1, $2)
+			ON CONFLICT DO NOTHING`, userID, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			// Already shared by this viewer: answer the count as-is.
+			var count int64
+			err = r.pool.QueryRow(ctx,
+				`SELECT share_count FROM events WHERE id = $1`, id).Scan(&count)
+			if err != nil {
+				return 0, ErrNotFound
+			}
+			return count, nil
+		}
+		// Pre-008 (no event_shares) or first share: fall through to
+		// the counter bump below.
+	}
+	var count int64
+	err := r.pool.QueryRow(ctx,
+		"UPDATE "+table+" SET share_count = share_count + 1 WHERE id = $1 RETURNING share_count",
+		id).Scan(&count)
+	if err != nil {
+		return 0, ErrNotFound
+	}
+	return count, nil
 }
 
 // IsFollowing reports whether follower follows creator (creator_follows).
@@ -437,11 +521,23 @@ func (r *Repository) ListFollowing(ctx context.Context, followerID uuid.UUID) ([
 	creators := []CreatorSummary{}
 	for rows.Next() {
 		var c CreatorSummary
-		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive); err != nil {
+		if err := rows.Scan(&c.UserID, &c.Handle, &c.StageName, &c.Category, &c.AvatarURL, &c.VerifiedBadge, &c.FollowerCount, &c.BannerURL, &c.IsLive, &c.Kind, &c.Activity, &c.LiveRoomID); err != nil {
 			return nil, err
 		}
 		r.resolveCreator(&c)
 		creators = append(creators, c)
 	}
 	return creators, rows.Err()
+}
+
+// SubscribeNewsletter upserts a landing-banner signup (migration 012).
+// Re-subscribing clears any earlier unsubscribe.
+func (r *Repository) SubscribeNewsletter(ctx context.Context, email, source string) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO newsletter_subscribers (email, source)
+		VALUES ($1, $2)
+		ON CONFLICT (email) DO UPDATE
+		SET source = EXCLUDED.source, unsubscribed_at = NULL, updated_at = now()`,
+		email, source)
+	return err
 }

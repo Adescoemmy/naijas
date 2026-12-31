@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -162,6 +163,17 @@ var preferenceKeys = map[string]bool{
 	"new_release_notifications": true,
 	"wallet_receipts":           true,
 	"weekly_digest":             true,
+	// Playback & Downloads (profile settings).
+	"always_show_captions": true,
+}
+
+// stringPreferenceKeys are non-boolean preferences stored in the same
+// users.preferences JSONB: phone / account type from Profile & Bio,
+// and the last subscription billing email.
+var stringPreferenceKeys = map[string]bool{
+	"phone_number":  true,
+	"account_type":  true,
+	"billing_email": true,
 }
 
 // profileVisibilityValues is the one non-boolean preference: the
@@ -179,6 +191,22 @@ func (h *Handler) UpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for key, value := range patch {
+		if stringPreferenceKeys[key] {
+			text, isString := value.(string)
+			if !isString || len(text) > 254 {
+				httputil.Error(w, http.StatusBadRequest, fmt.Sprintf("preference %q must be a short string", key))
+				return
+			}
+			if key == "account_type" && text != "" && text != "individual" && text != "organization" {
+				httputil.Error(w, http.StatusBadRequest, `preference "account_type" must be "individual" or "organization"`)
+				return
+			}
+			if key == "billing_email" && text != "" && !strings.Contains(text, "@") {
+				httputil.Error(w, http.StatusBadRequest, `preference "billing_email" must be an email address`)
+				return
+			}
+			continue
+		}
 		if key == "profile_visibility" {
 			visibility, isString := value.(string)
 			if !isString || !profileVisibilityValues[visibility] {

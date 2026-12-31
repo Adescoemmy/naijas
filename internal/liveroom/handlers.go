@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -49,6 +50,30 @@ type createRoomRequest struct {
 	Category string `json:"category"`
 	Audience string `json:"audience"` // public, followers or subscribers
 	EventID  string `json:"event_id"` // optional
+	// Go Live Setup interaction rules + Mobile Go Live cover.
+	// Omitted = allowed (schema defaults).
+	AllowGifts    *bool  `json:"allow_gifts"`
+	AllowComments *bool  `json:"allow_comments"`
+	AllowShares   *bool  `json:"allow_shares"`
+	CoverURL      string `json:"cover_url"`
+}
+
+// validRoomCover accepts the creator's own uploaded poster (object
+// key or its display URL) or an https image URL. Anything else —
+// javascript:, data:, relative paths — is rejected so the cover can
+// never become an injection vector on viewer cards.
+func validRoomCover(creatorID uuid.UUID, cover string) bool {
+	cover = strings.TrimSpace(cover)
+	if cover == "" {
+		return true
+	}
+	if len(cover) > 2048 {
+		return false
+	}
+	if strings.HasPrefix(cover, "uploads/"+creatorID.String()+"/") {
+		return true
+	}
+	return strings.HasPrefix(cover, "https://")
 }
 
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +123,14 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	room, err := h.Rooms.Create(r.Context(), creatorID, eventID, req.Title, req.Category, req.Audience)
+	if !validRoomCover(creatorID, req.CoverURL) {
+		httputil.Error(w, http.StatusBadRequest, "cover_url must be your uploaded poster or an https image URL")
+		return
+	}
+	room, err := h.Rooms.CreateWithOptions(r.Context(), creatorID, eventID, req.Title, req.Category, req.Audience, RoomOptions{
+		AllowGifts: req.AllowGifts, AllowComments: req.AllowComments,
+		AllowShares: req.AllowShares, CoverURL: strings.TrimSpace(req.CoverURL),
+	})
 	if err != nil {
 		log.Printf("liveroom: create room (go-live setup) creator=%s title=%q audience=%s: %v", creatorID, req.Title, req.Audience, err)
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
@@ -317,23 +349,47 @@ func (h *Handler) End(w http.ResponseWriter, r *http.Request) {
 	httputil.Message(w, http.StatusOK, "room ended")
 }
 
-// DeleteComment lets a room's own creator soft-delete a chat message.
+// DeleteComment soft-deletes a chat message. The room's creator may
+// delete any message in their room (moderation); the author may
+// delete their own. Mounted as DELETE
+// /live-rooms/{roomID}/chat/{msgID},
+// /live-rooms/{roomID}/comments/{commentID} and the older
+// /live-rooms/{roomID}/comments/{commentID} creator spelling — all
+// the same handler, so the frontend's deleteRoomComment path works.
 func (h *Handler) DeleteComment(w http.ResponseWriter, r *http.Request) {
-	messageID, err := uuid.Parse(chi.URLParam(r, "commentID"))
+	rawID := chi.URLParam(r, "commentID")
+	if rawID == "" {
+		rawID = chi.URLParam(r, "msgID")
+	}
+	messageID, err := uuid.Parse(rawID)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid comment id")
 		return
 	}
 
-	roomID, err := h.Rooms.RoomIDForMessage(r.Context(), messageID)
+	roomID, authorID, err := h.Rooms.MessageOwner(r.Context(), messageID)
 	if err != nil {
 		httputil.Error(w, http.StatusNotFound, "comment not found")
 		return
 	}
+	// When the path names a room, the message must belong to it.
+	if pathRoom := chi.URLParam(r, "roomID"); pathRoom != "" {
+		if parsed, err := uuid.Parse(pathRoom); err != nil || parsed != roomID {
+			httputil.Error(w, http.StatusNotFound, "comment not found")
+			return
+		}
+	}
 
-	if status, msg, err := h.checkOwnership(r, roomID); err != nil {
-		httputil.Error(w, status, msg)
+	callerID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
+	}
+	if callerID != authorID {
+		if status, msg, err := h.checkOwnership(r, roomID); err != nil {
+			httputil.Error(w, status, msg)
+			return
+		}
 	}
 
 	if err := h.Rooms.DeleteComment(r.Context(), messageID); err != nil {
@@ -344,7 +400,10 @@ func (h *Handler) DeleteComment(w http.ResponseWriter, r *http.Request) {
 		"room_id":    roomID,
 		"message_id": messageID,
 	})
-	httputil.Message(w, http.StatusOK, "comment deleted")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true, "deleted": true,
+		"room_id": roomID, "message_id": messageID, "comment_id": messageID,
+	})
 }
 
 // checkOwnership returns a non-nil error (with the right HTTP status and

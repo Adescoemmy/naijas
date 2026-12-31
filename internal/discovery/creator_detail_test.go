@@ -87,9 +87,8 @@ func TestCreatorDetailJSONPopulated(t *testing.T) {
 	cover := "https://example.test/cover.jpg"
 	duration := 214
 	c := CreatorDetail{
-		CreatorSummary: CreatorSummary{UserID: uuid.New(), Handle: "folalive", StageName: "Fola Live", Category: "Afrobeats"},
+		CreatorSummary: CreatorSummary{UserID: uuid.New(), Handle: "folalive", StageName: "Fola Live", Category: "Afrobeats", LiveRoomID: &roomID},
 		FollowingCount: 7,
-		LiveRoomID:     &roomID,
 		Stats:          CreatorStats{EventsCount: 2, TracksCount: 3, VideosCount: 1, AlbumsCount: 1},
 		Events: []CreatorEventSummary{{
 			ID: uuid.New(), Slug: "fola-live-now-session", Title: "Fola Live Now Session",

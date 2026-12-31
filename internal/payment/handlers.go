@@ -57,12 +57,72 @@ type Handler struct {
 // ---------- Checkout ----------
 
 type checkoutRequest struct {
-	Purpose       string `json:"purpose"`        // "event_pass" (default) or "subscription"
+	Purpose       string `json:"purpose"`        // "event_pass" (default), "subscription" or "coin_bundle"
 	TierID        string `json:"tier_id"`        // required when purpose == "event_pass"
+	EventID       string `json:"event_id"`       // optional; when sent the tier must belong to it
 	PlanCode      string `json:"plan_code"`      // required when purpose == "subscription"
+	BundleCode    string `json:"bundle_code"`    // required when purpose == "coin_bundle"
+	TargetID      string `json:"target_id"`      // alias: tier_id / plan_code / bundle_code by purpose
 	Gateway       string `json:"gateway"`        // "paystack" or "flutterwave"
 	Currency      string `json:"currency"`       // NGN, USD or GBP
 	PaymentMethod string `json:"payment_method"` // card (default), bank_transfer, ussd, mobile_wallet
+	// AmountMinor is optional: when the client sends the amount it
+	// expects to pay, it must equal the server-side price for the
+	// chosen tier/plan/bundle in the chosen currency, or checkout
+	// is rejected (AMOUNT_MISMATCH) instead of charging a
+	// different amount than the screen showed.
+	AmountMinor *int `json:"amount_minor"`
+	Amount      *int `json:"amount"` // alias of amount_minor
+	// BillingEmail is where the payer wants receipts (subscription
+	// checkout's Billing email field); validated, persisted on the
+	// transaction and used as the gateway email when present.
+	BillingEmail string `json:"billing_email"`
+}
+
+// validBillingEmail is a deliberately small shape check (one @, a dot
+// in the domain, no spaces) — deliverability is the gateway's job.
+func validBillingEmail(email string) bool {
+	if len(email) > 254 || strings.ContainsAny(email, " \t\r\n") {
+		return false
+	}
+	at := strings.LastIndex(email, "@")
+	return at > 0 && strings.Contains(email[at+1:], ".") && !strings.HasSuffix(email, ".")
+}
+
+// normalizeCurrency upper-cases and validates a checkout currency.
+// Anything outside NGN/USD/GBP is rejected, never priced as NGN.
+func normalizeCurrency(raw string) (string, bool) {
+	currency := strings.ToUpper(strings.TrimSpace(raw))
+	switch currency {
+	case "NGN", "USD", "GBP":
+		return currency, true
+	}
+	return currency, false
+}
+
+// clientAmountOK checks an optional client-sent amount against the
+// server price. Returns false (and writes nothing) on mismatch.
+func clientAmountOK(sent *int, alias *int, expected int) bool {
+	for _, v := range []*int{sent, alias} {
+		if v != nil && *v != expected {
+			return false
+		}
+	}
+	return true
+}
+
+func writeAmountMismatch(w http.ResponseWriter, currency string, expected int) {
+	httputil.JSON(w, http.StatusBadRequest, map[string]interface{}{
+		"error":        "amount does not match the price in the selected currency",
+		"code":         "AMOUNT_MISMATCH",
+		"currency":     currency,
+		"amount_minor": expected,
+	})
+}
+
+func writeCurrencyUnsupported(w http.ResponseWriter) {
+	httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+		"currency must be NGN, USD or GBP")
 }
 
 // checkoutResponse is the one shape every checkout returns (event pass,
@@ -82,6 +142,17 @@ type checkoutResponse struct {
 	Gateway          string     `json:"gateway"`
 	PaymentMethod    string     `json:"payment_method"`
 	ExpiresAt        *time.Time `json:"expires_at"`
+	// What is actually being charged, echoed so the screen can
+	// verify tier/currency/amount before opening the popup.
+	Purpose      string     `json:"purpose"`
+	Currency     string     `json:"currency"`
+	AmountMinor  int        `json:"amount_minor"`
+	TargetID     string     `json:"target_id"`
+	TierID       string     `json:"tier_id,omitempty"`
+	EventID      *uuid.UUID `json:"event_id,omitempty"`
+	PlanCode     string     `json:"plan_code,omitempty"`
+	BundleCode   string     `json:"bundle_code,omitempty"`
+	BillingEmail string     `json:"billing_email,omitempty"`
 }
 
 // startGatewayCheckout asks the transaction's gateway to begin payment
@@ -97,6 +168,18 @@ func (h *Handler) startGatewayCheckout(email string, tx *Transaction) (checkoutR
 		Gateway:       tx.Gateway,
 		PaymentMethod: tx.PaymentMethod,
 		ExpiresAt:     tx.ExpiresAt,
+		Purpose:       tx.Purpose,
+		Currency:      tx.Currency,
+		AmountMinor:   tx.AmountMinor,
+		TargetID:      tx.TargetID,
+	}
+	switch tx.Purpose {
+	case PurposeEventPass:
+		resp.TierID = tx.TargetID
+	case PurposeSubscription:
+		resp.PlanCode = tx.TargetID
+	case PurposeCoinBundle:
+		resp.BundleCode = tx.TargetID
 	}
 	switch tx.Gateway {
 	case GatewayPaystack:
@@ -127,9 +210,13 @@ func (h *Handler) startGatewayCheckout(email string, tx *Transaction) (checkoutR
 // returns a hosted checkout URL from the chosen gateway. Requires auth.
 func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	var req checkoutRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	req.Gateway = strings.ToLower(strings.TrimSpace(req.Gateway))
+	if req.Gateway == "" {
+		req.Gateway = GatewayPaystack
 	}
 	if req.Gateway != GatewayPaystack && req.Gateway != GatewayFlutterwave {
 		httputil.Error(w, http.StatusBadRequest, "gateway must be 'paystack' or 'flutterwave'")
@@ -138,18 +225,42 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGateway(w, req.Gateway) {
 		return
 	}
-	if req.Currency != "NGN" && req.Currency != "USD" && req.Currency != "GBP" {
-		httputil.Error(w, http.StatusBadRequest, "currency must be NGN, USD or GBP")
+	currency, ok := normalizeCurrency(req.Currency)
+	if !ok {
+		writeCurrencyUnsupported(w)
 		return
 	}
+	req.Currency = currency
 	method, err := NormalizePaymentMethod(req.PaymentMethod)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	req.PaymentMethod = method
+	req.BillingEmail = strings.TrimSpace(req.BillingEmail)
+	if req.BillingEmail != "" && !validBillingEmail(req.BillingEmail) {
+		httputil.Error(w, http.StatusBadRequest, "billing_email must be a valid email address")
+		return
+	}
 	if req.Purpose == "" {
 		req.Purpose = PurposeEventPass
+	}
+	switch req.Purpose {
+	case PurposeEventPass, PurposeSubscription, PurposeCoinBundle:
+	default:
+		httputil.Error(w, http.StatusBadRequest,
+			"purpose must be event_pass, subscription or coin_bundle")
+		return
+	}
+	// target_id is the generic alias for the purpose-specific id.
+	if req.TierID == "" && req.Purpose == PurposeEventPass {
+		req.TierID = req.TargetID
+	}
+	if req.PlanCode == "" && req.Purpose == PurposeSubscription {
+		req.PlanCode = req.TargetID
+	}
+	if req.BundleCode == "" && req.Purpose == PurposeCoinBundle {
+		req.BundleCode = req.TargetID
 	}
 
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
@@ -164,6 +275,14 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 		h.checkoutSubscription(w, r, userID, req)
 		return
 	}
+	if req.Purpose == PurposeCoinBundle {
+		h.checkoutCoinBundle(w, r, userID, checkoutCoinBundleRequest{
+			BundleCode: req.BundleCode, Gateway: req.Gateway,
+			Currency: req.Currency, PaymentMethod: req.PaymentMethod,
+			AmountMinor: req.AmountMinor, Amount: req.Amount,
+		})
+		return
+	}
 
 	tierID, err := uuid.Parse(req.TierID)
 	if err != nil {
@@ -175,6 +294,26 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httputil.Error(w, http.StatusNotFound, "ticket tier not found")
 		return
+	}
+	// The tier_id is respected exactly: when the client also names
+	// the event, the tier must belong to that event (no silently
+	// substituting another tier/event).
+	if req.EventID != "" {
+		eventID, err := uuid.Parse(req.EventID)
+		if err != nil {
+			// Slug spelling is accepted for the event reference.
+			ev, slugErr := h.Events.FindByIDOrSlug(ctx, req.EventID)
+			if slugErr != nil {
+				httputil.Error(w, http.StatusBadRequest, "invalid event_id")
+				return
+			}
+			eventID = ev.ID
+		}
+		if tier.EventID != eventID {
+			httputil.ErrorCode(w, http.StatusBadRequest, "TIER_EVENT_MISMATCH",
+				"ticket tier does not belong to this event")
+			return
+		}
 	}
 
 	alreadyHasPass, err := h.Events.HasPass(ctx, userID, tier.EventID)
@@ -196,7 +335,12 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 	// IMPORTANT: price comes from the server-side tier record, never from the client.
 	amountMinor := tier.PriceFor(req.Currency)
 	if amountMinor <= 0 {
-		httputil.Error(w, http.StatusBadRequest, "this tier is not available in the selected currency")
+		httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+			"this tier is not available in the selected currency")
+		return
+	}
+	if !clientAmountOK(req.AmountMinor, req.Amount, amountMinor) {
+		writeAmountMismatch(w, req.Currency, amountMinor)
 		return
 	}
 	if err := ValidateCheckoutInput(u.Email, req.Currency, amountMinor); err != nil {
@@ -223,6 +367,7 @@ func (h *Handler) Checkout(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadGateway, "could not start payment with the selected provider, please try again")
 		return
 	}
+	resp.EventID = &tier.EventID
 
 	httputil.JSON(w, http.StatusOK, resp)
 }
@@ -247,10 +392,19 @@ func (h *Handler) checkoutSubscription(w http.ResponseWriter, r *http.Request, u
 
 	amountMinor := plan.PriceFor(req.Currency)
 	if amountMinor <= 0 {
-		httputil.Error(w, http.StatusBadRequest, "this plan is not available in the selected currency")
+		httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+			"this plan is not available in the selected currency")
 		return
 	}
-	if err := ValidateCheckoutInput(u.Email, req.Currency, amountMinor); err != nil {
+	if !clientAmountOK(req.AmountMinor, req.Amount, amountMinor) {
+		writeAmountMismatch(w, req.Currency, amountMinor)
+		return
+	}
+	billingEmail := req.BillingEmail
+	if billingEmail == "" {
+		billingEmail = u.Email
+	}
+	if err := ValidateCheckoutInput(billingEmail, req.Currency, amountMinor); err != nil {
 		httputil.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -266,8 +420,14 @@ func (h *Handler) checkoutSubscription(w http.ResponseWriter, r *http.Request, u
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
+	if err := h.Transactions.SetBillingEmail(ctx, tx.TxRef, billingEmail); err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "could not save your billing email, please try again")
+		return
+	}
+	tx.BillingEmail = billingEmail
 
-	resp, err := h.startGatewayCheckout(u.Email, tx)
+	resp, err := h.startGatewayCheckout(billingEmail, tx)
+	resp.BillingEmail = billingEmail
 	if err != nil {
 		httputil.Error(w, http.StatusBadGateway, "could not start payment with the selected provider, please try again")
 		return
@@ -285,11 +445,13 @@ type sessionStatusResponse struct {
 	Gateway          string     `json:"gateway"`
 	GatewayStatus    string     `json:"gateway_status,omitempty"` // gateway's own word, verify endpoint only
 	Purpose          string     `json:"purpose"`
+	TargetID         string     `json:"target_id"`
 	Currency         string     `json:"currency"`
 	Amount           int        `json:"amount_minor"`
 	PaymentMethod    string     `json:"payment_method"`
 	ExpiresAt        *time.Time `json:"expires_at"`
 	ExpiresInSeconds int        `json:"expires_in_seconds"`
+	BillingEmail     string     `json:"billing_email,omitempty"`
 }
 
 func sessionStatus(tx *Transaction, gatewayStatus string, now time.Time) sessionStatusResponse {
@@ -300,11 +462,13 @@ func sessionStatus(tx *Transaction, gatewayStatus string, now time.Time) session
 		Gateway:          tx.Gateway,
 		GatewayStatus:    gatewayStatus,
 		Purpose:          tx.Purpose,
+		TargetID:         tx.TargetID,
 		Currency:         tx.Currency,
 		Amount:           tx.AmountMinor,
 		PaymentMethod:    tx.PaymentMethod,
 		ExpiresAt:        tx.ExpiresAt,
 		ExpiresInSeconds: ExpiresInSeconds(tx.ExpiresAt, now),
+		BillingEmail:     tx.BillingEmail,
 	}
 }
 
@@ -340,6 +504,7 @@ func (h *Handler) GetSessionStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	tx.BillingEmail = h.Transactions.BillingEmail(r.Context(), tx.TxRef)
 	httputil.JSON(w, http.StatusOK, sessionStatus(tx, "", now))
 }
 
@@ -476,18 +641,32 @@ func (h *Handler) ListCoinBundles(w http.ResponseWriter, r *http.Request) {
 
 type checkoutCoinBundleRequest struct {
 	BundleCode    string `json:"bundle_code"`
+	TargetID      string `json:"target_id"` // alias of bundle_code
 	Gateway       string `json:"gateway"`
 	Currency      string `json:"currency"`
 	PaymentMethod string `json:"payment_method"` // card (default), bank_transfer, ussd, mobile_wallet
+	AmountMinor   *int   `json:"amount_minor"`
+	Amount        *int   `json:"amount"`
 }
 
 // CheckoutCoinBundle creates a pending transaction for a coin top-up —
 // same pattern as Checkout for event tickets, just a different product.
 func (h *Handler) CheckoutCoinBundle(w http.ResponseWriter, r *http.Request) {
 	var req checkoutCoinBundleRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	// Auth is checked inside, after gateway/currency validation,
+	// matching the original recharge ordering.
+	userID, _ := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
+	h.checkoutCoinBundle(w, r, userID, req)
+}
+
+func (h *Handler) checkoutCoinBundle(w http.ResponseWriter, r *http.Request, userID uuid.UUID, req checkoutCoinBundleRequest) {
+	req.Gateway = strings.ToLower(strings.TrimSpace(req.Gateway))
+	if req.Gateway == "" {
+		req.Gateway = GatewayPaystack
 	}
 	if req.Gateway != GatewayPaystack && req.Gateway != GatewayFlutterwave {
 		httputil.Error(w, http.StatusBadRequest, "gateway must be 'paystack' or 'flutterwave'")
@@ -496,9 +675,14 @@ func (h *Handler) CheckoutCoinBundle(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGateway(w, req.Gateway) {
 		return
 	}
-	if req.Currency != "NGN" && req.Currency != "USD" && req.Currency != "GBP" {
-		httputil.Error(w, http.StatusBadRequest, "currency must be NGN, USD or GBP")
+	currency, ok := normalizeCurrency(req.Currency)
+	if !ok {
+		writeCurrencyUnsupported(w)
 		return
+	}
+	req.Currency = currency
+	if req.BundleCode == "" {
+		req.BundleCode = req.TargetID
 	}
 	method, err := NormalizePaymentMethod(req.PaymentMethod)
 	if err != nil {
@@ -506,9 +690,7 @@ func (h *Handler) CheckoutCoinBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.PaymentMethod = method
-
-	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
-	if !ok {
+	if userID == uuid.Nil {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -529,7 +711,12 @@ func (h *Handler) CheckoutCoinBundle(w http.ResponseWriter, r *http.Request) {
 
 	amountMinor := bundle.PriceFor(req.Currency)
 	if amountMinor <= 0 {
-		httputil.Error(w, http.StatusBadRequest, "this bundle is not available in the selected currency")
+		httputil.ErrorCode(w, http.StatusBadRequest, "CURRENCY_NOT_SUPPORTED",
+			"this bundle is not available in the selected currency")
+		return
+	}
+	if !clientAmountOK(req.AmountMinor, req.Amount, amountMinor) {
+		writeAmountMismatch(w, req.Currency, amountMinor)
 		return
 	}
 	if err := ValidateCheckoutInput(u.Email, req.Currency, amountMinor); err != nil {

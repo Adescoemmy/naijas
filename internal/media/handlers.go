@@ -3,6 +3,7 @@ package media
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -330,7 +331,7 @@ func (h *Handler) ToggleSaved(w http.ResponseWriter, r *http.Request) {
 }
 
 // Library is a combined "your stuff" view: saved tracks, the caller's
-// own playlists and their unexpired offline downloads. Followed creators
+// own playlists and their offline downloads (expired included, for Renew). Followed creators
 // live on GET /me/following and history on GET /me/history.
 func (h *Handler) Library(w http.ResponseWriter, r *http.Request) {
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
@@ -375,6 +376,26 @@ func (h *Handler) ListHistory(w http.ResponseWriter, r *http.Request) {
 	httputil.JSON(w, http.StatusOK, entries)
 }
 
+// DeleteHistoryItem backs DELETE /me/history/{id}: drop one entry
+// from the caller's watch history without clearing the rest.
+func (h *Handler) DeleteHistoryItem(w http.ResponseWriter, r *http.Request) {
+	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	assetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "invalid history id")
+		return
+	}
+	if err := h.Media.DeleteHistoryItem(r.Context(), userID, assetID); err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+		return
+	}
+	httputil.Message(w, http.StatusOK, "history item removed")
+}
+
 func (h *Handler) ClearHistory(w http.ResponseWriter, r *http.Request) {
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
 	if !ok {
@@ -390,6 +411,8 @@ func (h *Handler) ClearHistory(w http.ResponseWriter, r *http.Request) {
 
 type downloadLicenseRequest struct {
 	AssetID  string `json:"asset_id"`
+	MediaID  string `json:"media_id"` // alias of asset_id
+	VideoID  string `json:"video_id"` // alias of asset_id
 	DeviceID string `json:"device_id"`
 }
 
@@ -397,29 +420,34 @@ type downloadLicenseResponse struct {
 	LicenseKey string    `json:"license_key"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	AssetID    uuid.UUID `json:"asset_id"`
+	MediaID    uuid.UUID `json:"media_id"`
 	// DownloadURL is a short-lived presigned GET for the actual file
 	// (fetch it promptly and store it offline under the license).
-	// Omitted when the asset has no uploaded file (external HLS) or
-	// storage is not configured — the license is still issued, as
-	// before, but there are no bytes to hand out.
+	// URL mirrors it. Signed says the URL is a presigned storage GET.
 	DownloadURL          string     `json:"download_url,omitempty"`
+	URL                  string     `json:"url,omitempty"`
+	Signed               bool       `json:"signed"`
 	DownloadURLExpiresAt *time.Time `json:"download_url_expires_at,omitempty"`
 	SizeBytes            int64      `json:"size_bytes"`
+	DownloadCount        int64      `json:"download_count"`
 }
 
-// IssueDownloadLicense backs POST /downloads/license. Downloads are
-// a subscription feature, per the spec ("time-limited offline
-// licenses tied to active subscriptions"): no active subscription
-// means 403 SUBSCRIPTION_REQUIRED, for public tracks too. The one
-// exception is the creator downloading their own content. The asset
-// must exist and be published (or the caller's own draft).
+// IssueDownloadLicense backs POST /downloads/license
+// {asset_id|media_id|video_id, device_id}.
 func (h *Handler) IssueDownloadLicense(w http.ResponseWriter, r *http.Request) {
 	var req downloadLicenseRequest
-	if err := httputil.Decode(r, &req); err != nil {
+	if err := httputil.DecodeLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	assetID, err := uuid.Parse(req.AssetID)
+	ref := req.AssetID
+	if ref == "" {
+		ref = req.MediaID
+	}
+	if ref == "" {
+		ref = req.VideoID
+	}
+	assetID, err := uuid.Parse(ref)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "invalid asset_id")
 		return
@@ -428,7 +456,36 @@ func (h *Handler) IssueDownloadLicense(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "device_id is required")
 		return
 	}
+	h.issueDownload(w, r, assetID, req.DeviceID, false)
+}
 
+// DownloadVideo backs POST /videos/{id}/download (and
+// /media/videos/{id}/download, /media/{id}/download): the signed
+// download for a video/replay. Unlike the license endpoint it is
+// strict — no downloadable file (external HLS only) or unconfigured
+// storage answers an error instead of a license with no bytes.
+// Body is optional: {device_id} defaults to "web".
+func (h *Handler) DownloadVideo(w http.ResponseWriter, r *http.Request) {
+	assetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "invalid video id")
+		return
+	}
+	deviceID := "web"
+	if r.Body != nil {
+		var req downloadLicenseRequest
+		if err := httputil.DecodeLenient(r, &req); err == nil && req.DeviceID != "" {
+			deviceID = req.DeviceID
+		}
+	}
+	h.issueDownload(w, r, assetID, deviceID, true)
+}
+
+// issueDownload is the shared offline-download gate: downloads are a
+// subscription feature, with two exceptions — the creator's own
+// content, and a pass holder downloading that event's replay. The
+// asset must exist and be published (or the caller's own draft).
+func (h *Handler) issueDownload(w http.ResponseWriter, r *http.Request, assetID uuid.UUID, deviceID string, strict bool) {
 	userID, ok := r.Context().Value(middleware.ContextKeyUserID).(uuid.UUID)
 	if !ok {
 		httputil.Error(w, http.StatusUnauthorized, "authentication required")
@@ -441,12 +498,34 @@ func (h *Handler) IssueDownloadLicense(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusNotFound, "media not found")
 		return
 	}
+	if strict && asset.MediaType != TypeVideo && asset.MediaType != TypeReplay &&
+		!strings.Contains(r.URL.Path, "/media/") {
+		httputil.Error(w, http.StatusNotFound, "video not found")
+		return
+	}
+
+	// The downloadable file is the stored object (uploads/... for
+	// creator video, recordings/... for a replay). External HLS has
+	// no file to hand out.
+	objectKey := ""
+	if asset.ObjectKey != nil {
+		objectKey = *asset.ObjectKey
+	}
+	if strict && objectKey == "" {
+		httputil.ErrorCode(w, http.StatusConflict, "DOWNLOAD_NOT_AVAILABLE",
+			"this video has no downloadable file")
+		return
+	}
+	if strict && (h.Storage == nil || !h.Storage.Configured()) {
+		httputil.ErrorCode(w, http.StatusNotImplemented, "STORAGE_NOT_CONFIGURED",
+			"downloads are not configured yet — storage credentials are missing")
+		return
+	}
 
 	// License can't outlive the subscription period, whichever is
-	// shorter. The owner needs no subscription for their own file;
-	// their license is simply the 30-day cap.
+	// shorter. Owner/pass-holder licenses are simply the 30-day cap.
 	expiresAt := time.Now().Add(30 * 24 * time.Hour)
-	if userID != asset.CreatorID {
+	if userID != asset.CreatorID && !h.Media.HasEventPassForAsset(ctx, userID, assetID) {
 		sub, err := h.Subscriptions.FindActiveForUser(ctx, userID)
 		if errors.Is(err, subscription.ErrNotFound) {
 			httputil.ErrorCode(w, http.StatusForbidden, "SUBSCRIPTION_REQUIRED", "an active subscription is required to download for offline viewing")
@@ -471,7 +550,7 @@ func (h *Handler) IssueDownloadLicense(w http.ResponseWriter, r *http.Request) {
 	if asset.SizeBytes != nil {
 		sizeBytes = *asset.SizeBytes
 	}
-	if err := h.Media.IssueDownloadLicense(ctx, userID, assetID, req.DeviceID, licenseKey, expiresAt, sizeBytes); err != nil {
+	if err := h.Media.IssueDownloadLicense(ctx, userID, assetID, deviceID, licenseKey, expiresAt, sizeBytes); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
@@ -482,31 +561,60 @@ func (h *Handler) IssueDownloadLicense(w http.ResponseWriter, r *http.Request) {
 
 	resp := downloadLicenseResponse{
 		LicenseKey: licenseKey, ExpiresAt: expiresAt,
-		AssetID: assetID, SizeBytes: sizeBytes,
+		AssetID: assetID, MediaID: assetID, SizeBytes: sizeBytes,
+		DownloadCount: asset.DownloadCount + 1,
 	}
 	// Hand out the bytes the same way playback does: a presigned GET
 	// straight from R2/S3 (Range-capable, never proxied), with the
 	// playback TTL. The license outlives the URL on purpose — the
 	// client downloads once, then the license governs offline use.
-	if asset.ObjectKey != nil && *asset.ObjectKey != "" &&
-		h.Storage != nil && h.Storage.Configured() {
+	if objectKey != "" && h.Storage != nil && h.Storage.Configured() {
 		ttl := h.PlaybackTTL
 		if ttl <= 0 {
 			ttl = 2 * time.Hour
 		}
-		if signedURL, err := h.Storage.PresignGet(*asset.ObjectKey, ttl); err == nil {
+		if signedURL, err := h.Storage.PresignGet(objectKey, ttl); err == nil {
 			urlExpiresAt := time.Now().UTC().Add(ttl)
 			resp.DownloadURL = signedURL
+			resp.URL = signedURL
+			resp.Signed = true
 			resp.DownloadURLExpiresAt = &urlExpiresAt
+		} else if strict {
+			httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
+			return
 		}
 	}
 	privateNoStore(w)
 	httputil.JSON(w, http.StatusCreated, resp)
 }
 
-// ListVideos backs GET /videos: a bare array of published public videos.
+// ListVideos backs GET /videos: a bare array of published public
+// videos, each with like_count/share_count (and liked for signed-in
+// callers). ?type=replay lists replay recordings, ?type=all both.
 func (h *Handler) ListVideos(w http.ResponseWriter, r *http.Request) {
-	assets, err := h.Media.ListPublishedByType(r.Context(), TypeVideo, 50)
+	mediaType := TypeVideo
+	switch r.URL.Query().Get("type") {
+	case "", "video":
+	case "replay":
+		mediaType = TypeReplay
+	case "all":
+		mediaType = ""
+	default:
+		httputil.Error(w, http.StatusBadRequest, "type must be video, replay or all")
+		return
+	}
+	var assets []Asset
+	var err error
+	if mediaType == "" {
+		videos, err1 := h.Media.ListPublishedByType(r.Context(), TypeVideo, 50)
+		replays, err2 := h.Media.ListPublishedByType(r.Context(), TypeReplay, 50)
+		assets, err = append(videos, replays...), err1
+		if err == nil {
+			err = err2
+		}
+	} else {
+		assets, err = h.Media.ListPublishedByType(r.Context(), mediaType, 50)
+	}
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
@@ -514,16 +622,31 @@ func (h *Handler) ListVideos(w http.ResponseWriter, r *http.Request) {
 	if assets == nil {
 		assets = []Asset{}
 	}
+	if userID, ok := callerID(r); ok {
+		for i := range assets {
+			if liked, count, err := h.Media.LikeState(r.Context(), userID, assets[i].ID); err == nil {
+				assets[i].Liked = liked
+				assets[i].LikeCount = count
+			}
+		}
+		privateNoStore(w)
+	}
 	stripPublicURLsAll(assets)
 	httputil.JSON(w, http.StatusOK, assets)
 }
 
 type videoDetailResponse struct {
-	Video   *Asset  `json:"video"`
-	Related []Asset `json:"related"`
+	Video      *Asset  `json:"video"`
+	Related    []Asset `json:"related"`
+	Liked      bool    `json:"liked"`
+	LikeCount  int64   `json:"like_count"`
+	Bookmarked bool    `json:"bookmarked"`
+	ShareCount int64   `json:"share_count"`
 }
 
-// VideoDetail backs GET /videos/{id}: {video, related}.
+// VideoDetail backs GET /videos/{id}: {video, related, liked,
+// like_count, bookmarked, share_count}. Replay assets answer here
+// too, so a replay screen can load its like state by asset id.
 func (h *Handler) VideoDetail(w http.ResponseWriter, r *http.Request) {
 	assetID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -531,14 +654,19 @@ func (h *Handler) VideoDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	asset, err := h.Media.FindByID(r.Context(), assetID)
-	if err != nil || asset.MediaType != TypeVideo {
+	if err != nil || (asset.MediaType != TypeVideo && asset.MediaType != TypeReplay) {
+		httputil.Error(w, http.StatusNotFound, "video not found")
+		return
+	}
+	userID, hasUser := callerID(r)
+	if !visibleForPlayback(asset, userID, hasUser) {
 		httputil.Error(w, http.StatusNotFound, "video not found")
 		return
 	}
 	// Metadata is the paywall teaser; the file itself only comes from
 	// the playback endpoint after the entitlement check. The owner
 	// keeps the keys for studio round-tripping.
-	if userID, ok := callerID(r); !ok || userID != asset.CreatorID {
+	if !hasUser || userID != asset.CreatorID {
 		stripPublicURLs(asset)
 	}
 	related, err := h.Media.Related(r.Context(), asset, 12)
@@ -549,7 +677,20 @@ func (h *Handler) VideoDetail(w http.ResponseWriter, r *http.Request) {
 		related = []Asset{}
 	}
 	stripPublicURLsAll(related)
-	httputil.JSON(w, http.StatusOK, videoDetailResponse{Video: asset, Related: related})
+	liked, likeCount, err := h.Media.LikeState(r.Context(), userID, assetID)
+	if err != nil {
+		liked, likeCount = false, asset.LikeCount
+	}
+	asset.Liked = liked
+	asset.LikeCount = likeCount
+	bookmarked := hasUser && h.Media.BookmarkState(r.Context(), userID, assetID)
+	if hasUser {
+		privateNoStore(w)
+	}
+	httputil.JSON(w, http.StatusOK, videoDetailResponse{
+		Video: asset, Related: related, Liked: liked, LikeCount: likeCount,
+		Bookmarked: bookmarked, ShareCount: asset.ShareCount,
+	})
 }
 
 type playlistDetailResponse struct {

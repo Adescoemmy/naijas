@@ -3,6 +3,7 @@ package wallet
 import (
 	"context"
 	"errors"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -97,4 +98,67 @@ func (r *Repository) applyDelta(ctx context.Context, userID uuid.UUID, delta int
 	}
 
 	return tx.Commit(ctx)
+}
+
+// ListHistory returns the caller's most recent ledger entries,
+// newest first, for the wallet "Recent Activity" list. Gift debits
+// resolve to the gift name/quantity and recharges to the Paystack
+// transaction reference; anything unresolved still returns the raw
+// ledger row with a generic label rather than being dropped.
+func (r *Repository) ListHistory(ctx context.Context, userID uuid.UUID, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	query := `
+		SELECT l.id, l.delta, l.balance_after, l.tx_type, l.reference_id, l.created_at,
+		       COALESCE(gc.name, ''), COALESCE(gt.quantity, 0),
+		       COALESCE(tx.tx_ref, '')
+		FROM coin_ledger l
+		LEFT JOIN gift_transactions gt ON gt.id = l.reference_id
+		LEFT JOIN gift_catalog gc ON gc.code = gt.gift_code
+		LEFT JOIN transactions tx ON tx.id = l.reference_id
+		WHERE l.user_id = $1
+		ORDER BY l.created_at DESC, l.id DESC
+		LIMIT $2`
+	rows, err := r.pool.Query(ctx, query, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	entries := []HistoryEntry{}
+	for rows.Next() {
+		var e HistoryEntry
+		var giftName, txRef string
+		var quantity int
+		if err := rows.Scan(&e.ID, &e.Delta, &e.BalanceAfter, &e.TxType, &e.ReferenceID, &e.CreatedAt, &giftName, &quantity, &txRef); err != nil {
+			return nil, err
+		}
+		switch e.TxType {
+		case TxTypeRecharge:
+			e.Label = "Paystack Wallet Top-Up"
+			if txRef != "" {
+				e.Detail = "Ref " + txRef
+			}
+		case TxTypeGiftSent:
+			if giftName != "" && quantity > 0 {
+				e.Label = "Gift sent"
+				e.Detail = giftName
+				if quantity > 1 {
+					e.Detail = giftName + " ×" + strconv.Itoa(quantity)
+				}
+			} else {
+				e.Label = "Gift sent"
+			}
+		case TxTypeGiftRefund:
+			e.Label = "Gift refund"
+			e.Detail = giftName
+		case TxTypePromoBonus:
+			e.Label = "Promo bonus"
+		default:
+			e.Label = "Wallet activity"
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
 }

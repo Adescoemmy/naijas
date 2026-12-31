@@ -66,7 +66,10 @@ func (h *Handler) Add(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	httputil.Message(w, http.StatusCreated, "bookmarked")
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{
+		"message": "bookmarked", "bookmarked": true,
+		"target_type": req.TargetType, "target_id": targetID,
+	})
 }
 
 func (h *Handler) Remove(w http.ResponseWriter, r *http.Request) {
@@ -89,5 +92,8 @@ func (h *Handler) Remove(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusInternalServerError, "something went wrong, please try again")
 		return
 	}
-	httputil.Message(w, http.StatusOK, "bookmark removed")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"message": "bookmark removed", "bookmarked": false,
+		"target_type": req.TargetType, "target_id": targetID,
+	})
 }

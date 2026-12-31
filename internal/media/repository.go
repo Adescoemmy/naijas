@@ -33,6 +33,8 @@ const assetColumns = `
 	m.id, m.creator_id, m.media_type, m.title, m.description, m.genre, m.album_id,
 	m.track_number, m.duration_sec, m.visibility, m.transcode_status,
 	m.hls_master_url, m.cover_url, m.play_count, m.download_count,
+	(SELECT COUNT(*) FROM saved_tracks st WHERE st.asset_id = m.id),
+	COALESCE(m.share_count, 0),
 	m.object_key, m.cover_object_key, m.content_type, m.size_bytes,
 	COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''), u.avatar_url,
 	m.created_at`
@@ -51,6 +53,7 @@ func (r *Repository) scanAsset(row pgx.Row, extra ...interface{}) (*Asset, error
 		&a.ID, &a.CreatorID, &a.MediaType, &a.Title, &a.Description, &a.Genre, &a.AlbumID,
 		&a.TrackNumber, &a.DurationSec, &a.Visibility, &a.Status,
 		&a.HLSMasterURL, &a.CoverURL, &a.PlayCount, &a.DownloadCount,
+		&a.LikeCount, &a.ShareCount,
 		&a.ObjectKey, &a.CoverObjectKey, &a.ContentType, &a.SizeBytes,
 		&a.CreatorName, &a.CreatorHandle, &a.CreatorAvatar, &a.CreatedAt,
 	}
@@ -63,9 +66,13 @@ func (r *Repository) scanAsset(row pgx.Row, extra ...interface{}) (*Asset, error
 	}
 	a.Access = a.Visibility
 	// Rows registered before migration 004 keep the object key in
-	// hls_master_url; surface it as object_key either way.
+	// hls_master_url, and replay recordings keep theirs there too
+	// (recordings/...); surface any non-URL reference as object_key
+	// so playback/download presign the same file.
 	if (a.ObjectKey == nil || *a.ObjectKey == "") &&
-		a.HLSMasterURL != nil && strings.HasPrefix(*a.HLSMasterURL, "uploads/") {
+		a.HLSMasterURL != nil && *a.HLSMasterURL != "" &&
+		!strings.HasPrefix(*a.HLSMasterURL, "http://") &&
+		!strings.HasPrefix(*a.HLSMasterURL, "https://") {
 		a.ObjectKey = a.HLSMasterURL
 	}
 	a.CoverURL = r.resolveCoverURL(a.CoverURL, a.CoverObjectKey)
@@ -141,8 +148,19 @@ func (r *Repository) IncrementDownloadCount(ctx context.Context, id uuid.UUID) e
 func (r *Repository) FindAlbumWithTracks(ctx context.Context, albumID uuid.UUID) (*Album, error) {
 	var a Album
 	a.Tracks = []Asset{}
-	err := r.pool.QueryRow(ctx, `SELECT id, creator_id, title, genre, cover_url, cover_object_key, release_date, created_at FROM albums WHERE id = $1`, albumID).
-		Scan(&a.ID, &a.CreatorID, &a.Title, &a.Genre, &a.CoverURL, &a.CoverObjectKey, &a.ReleaseDate, &a.CreatedAt)
+	err := r.pool.QueryRow(ctx, `
+		SELECT a.id, a.creator_id, a.title, a.genre, a.cover_url, a.cover_object_key,
+		       a.release_date, a.created_at,
+		       COALESCE(cp.stage_name, u.full_name, ''), COALESCE(u.handle, ''),
+		       u.avatar_url, cp.banner_url, COALESCE(cp.category, ''), cp.bio,
+		       COALESCE(cp.follower_count, 0), COALESCE(cp.verified_badge, false)
+		FROM albums a
+		JOIN users u ON u.id = a.creator_id
+		LEFT JOIN creator_profiles cp ON cp.user_id = a.creator_id
+		WHERE a.id = $1`, albumID).
+		Scan(&a.ID, &a.CreatorID, &a.Title, &a.Genre, &a.CoverURL, &a.CoverObjectKey, &a.ReleaseDate, &a.CreatedAt,
+			&a.ArtistName, &a.ArtistHandle, &a.ArtistAvatar, &a.ArtistBanner, &a.ArtistCategory, &a.ArtistBio,
+			&a.ArtistFollowerCount, &a.ArtistVerified)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -162,7 +180,51 @@ func (r *Repository) FindAlbumWithTracks(ctx context.Context, albumID uuid.UUID)
 		return nil, err
 	}
 	a.Tracks = tracks
+	playlists, err := r.playlistsFeaturingAlbum(ctx, albumID)
+	if err != nil {
+		return nil, err
+	}
+	a.Playlists = playlists
 	return &a, nil
+}
+
+// playlistsFeaturingAlbum returns public playlists containing at least
+// one published track from the album, most tracks first.
+func (r *Repository) playlistsFeaturingAlbum(ctx context.Context, albumID uuid.UUID) ([]PlaylistSummary, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT p.id, p.user_id, p.title, p.description, p.cover_url,
+		       p.is_public, COALESCE(cp.stage_name, u.full_name, ''),
+		       p.created_at::text, p.updated_at::text,
+		       (SELECT COUNT(*) FROM playlist_tracks pt
+		        JOIN media_assets m ON m.id = pt.asset_id
+		        WHERE pt.playlist_id = p.id AND `+publishedPublicTrack+`) AS track_count
+		FROM playlists p
+		JOIN users u ON u.id = p.user_id
+		LEFT JOIN creator_profiles cp ON cp.user_id = p.user_id
+		WHERE p.is_public AND EXISTS (
+			SELECT 1 FROM playlist_tracks pt
+			JOIN media_assets m ON m.id = pt.asset_id
+			WHERE pt.playlist_id = p.id AND m.album_id = $1 AND `+publishedPublicTrack+`
+		)
+		ORDER BY track_count DESC, p.updated_at DESC
+		LIMIT 12`, albumID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	playlists := []PlaylistSummary{}
+	for rows.Next() {
+		var pl PlaylistSummary
+		pl.AssetIDs = []uuid.UUID{}
+		pl.Tracks = []TrackRef{}
+		if err := rows.Scan(&pl.ID, &pl.UserID, &pl.Title, &pl.Description,
+			&pl.CoverURL, &pl.IsPublic, &pl.OwnerName, &pl.CreatedAt, &pl.UpdatedAt, &pl.TrackCount); err != nil {
+			return nil, err
+		}
+		pl.CoverURL = r.resolveCoverURL(pl.CoverURL, nil)
+		playlists = append(playlists, pl)
+	}
+	return playlists, rows.Err()
 }
 
 // ---------- Playlists ----------
@@ -294,6 +356,13 @@ func (r *Repository) ClearHistory(ctx context.Context, userID uuid.UUID) error {
 	return err
 }
 
+// DeleteHistoryItem removes one watch-history entry (the asset id from
+// GET /me/history) for the caller only — Continue Watching "Drop".
+func (r *Repository) DeleteHistoryItem(ctx context.Context, userID, assetID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `DELETE FROM watch_history WHERE user_id = $1 AND asset_id = $2`, userID, assetID)
+	return err
+}
+
 // ---------- Offline downloads ----------
 
 // IssueDownloadLicense records an offline download license. The licenseKey
@@ -331,17 +400,23 @@ func (r *Repository) ListOwnPlaylists(ctx context.Context, userID uuid.UUID, lim
 	return playlists, rows.Err()
 }
 
-// ListDownloads returns the caller's unexpired offline downloads joined
-// with their assets, newest first.
+// ListDownloads returns the caller's offline downloads joined with
+// their assets, newest first — including expired licenses (the latest
+// per asset) so the library can offer Renew instead of the row
+// silently vanishing.
 func (r *Repository) ListDownloads(ctx context.Context, userID uuid.UUID) ([]DownloadEntry, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT d.id, d.asset_id, m.title, m.media_type, m.cover_url, m.cover_object_key,
-		       COALESCE(cp.stage_name, u.full_name), d.size_bytes, d.expires_at, d.created_at
-		FROM offline_downloads d
+		       COALESCE(cp.stage_name, u.full_name), m.duration_sec, d.size_bytes, d.expires_at, d.created_at
+		FROM (
+			SELECT DISTINCT ON (asset_id) *
+			FROM offline_downloads
+			WHERE user_id = $1
+			ORDER BY asset_id, created_at DESC
+		) d
 		JOIN media_assets m ON m.id = d.asset_id
 		JOIN users u ON u.id = m.creator_id
 		LEFT JOIN creator_profiles cp ON cp.user_id = m.creator_id
-		WHERE d.user_id = $1 AND d.expires_at > now()
 		ORDER BY d.created_at DESC LIMIT 100`, userID)
 	if err != nil {
 		return nil, err
@@ -352,11 +427,36 @@ func (r *Repository) ListDownloads(ctx context.Context, userID uuid.UUID) ([]Dow
 	for rows.Next() {
 		var d DownloadEntry
 		var coverObjectKey *string
-		if err := rows.Scan(&d.ID, &d.AssetID, &d.Title, &d.MediaType, &d.CoverURL, &coverObjectKey, &d.CreatorName, &d.SizeBytes, &d.ExpiresAt, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.AssetID, &d.Title, &d.MediaType, &d.CoverURL, &coverObjectKey, &d.CreatorName, &d.DurationSec, &d.SizeBytes, &d.ExpiresAt, &d.CreatedAt); err != nil {
 			return nil, err
 		}
 		d.CoverURL = r.resolveCoverURL(d.CoverURL, coverObjectKey)
 		downloads = append(downloads, d)
 	}
 	return downloads, rows.Err()
+}
+
+// BookmarkState reports whether the user bookmarked this asset
+// (user_bookmarks, target_type=media_asset).
+func (r *Repository) BookmarkState(ctx context.Context, userID, assetID uuid.UUID) bool {
+	var exists bool
+	_ = r.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM user_bookmarks
+			WHERE target_type = 'media_asset' AND target_id = $2 AND user_id = $1)`,
+		userID, assetID).Scan(&exists)
+	return exists
+}
+
+// HasEventPassForAsset reports whether the user holds a pass for the
+// event whose replay recording is this asset — a pass holder may
+// download the replay without a subscription.
+func (r *Repository) HasEventPassForAsset(ctx context.Context, userID, assetID uuid.UUID) bool {
+	var exists bool
+	_ = r.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM live_rooms lr
+			JOIN event_passes ep ON ep.event_id = lr.event_id
+			WHERE lr.recording_asset_id = $2 AND ep.user_id = $1)`,
+		userID, assetID).Scan(&exists)
+	return exists
 }

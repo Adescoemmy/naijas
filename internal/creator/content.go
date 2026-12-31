@@ -90,6 +90,7 @@ func (h *Handler) contentInputFromRequest(
 		DurationSec: req.durationSec(),
 		AlbumID:     albumID,
 		TrackNumber: req.TrackNumber,
+		Language:    req.Language,
 	}
 
 	objectRef := strings.TrimSpace(req.ObjectKey)

@@ -92,18 +92,94 @@ func TestPresignGetSignsHostOnly(t *testing.T) {
 	}
 }
 
+// Supabase Storage's S3 endpoint carries a path prefix
+// (/storage/v1/s3). Presigned URLs must keep it — in the URL and in
+// the signature — or every upload/playback 404s. A trailing slash on
+// the configured endpoint must not double up either.
+func TestPresignKeepsEndpointPathPrefix(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://projref.storage.supabase.co/storage/v1/s3",
+		"https://projref.storage.supabase.co/storage/v1/s3/",
+	} {
+		c := testClient(endpoint)
+		c.Region = "eu-west-1" // Supabase signs with the project region, not "auto"
+		put, err := c.PresignPut("uploads/c1/poster/cover one.jpg", "image/jpeg", 15*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(put)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "/storage/v1/s3/naija-media/uploads/c1/poster/cover%20one.jpg"; u.EscapedPath() != want {
+			t.Errorf("endpoint %q: put path = %q, want %q", endpoint, u.EscapedPath(), want)
+		}
+		if got, want := u.Query().Get("X-Amz-Credential"),
+			"AKIDEXAMPLE/20261228/eu-west-1/s3/aws4_request"; got != want {
+			t.Errorf("credential = %q, want %q", got, want)
+		}
+		get, err := c.PresignGet("uploads/c1/audio/track.mp3", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(get, "/storage/v1/s3/naija-media/uploads/c1/audio/track.mp3?") {
+			t.Errorf("endpoint %q: get URL lost the prefix: %s", endpoint, get)
+		}
+	}
+
+	// The prefix is inside the signature: the same object signed
+	// against a bare host must not produce the same signature.
+	prefixed := testClient("https://projref.storage.supabase.co/storage/v1/s3")
+	bare := testClient("https://projref.storage.supabase.co")
+	pURL, err := prefixed.PresignGet("uploads/c1/audio/track.mp3", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bURL, err := bare.PresignGet("uploads/c1/audio/track.mp3", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pSig := mustQuery(t, pURL).Get("X-Amz-Signature")
+	bSig := mustQuery(t, bURL).Get("X-Amz-Signature")
+	if pSig == "" || pSig == bSig {
+		t.Fatalf("prefix not signed: prefixed sig %q, bare sig %q", pSig, bSig)
+	}
+}
+
+func mustQuery(t *testing.T, raw string) url.Values {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Query()
+}
+
 // fakeS3 is a minimal in-memory S3: HEAD/DELETE with header signing
 // present, keyed by path. It records what the client actually sent.
+// prefix simulates a path-prefixed endpoint (Supabase /storage/v1/s3):
+// requests without it 404, like the real service.
 type fakeS3 struct {
 	objects map[string]ObjectInfo
 	deleted []string
 	auth    []string
+	paths   []string
+	prefix  string
 }
 
 func (f *fakeS3) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.auth = append(f.auth, r.Header.Get("Authorization"))
-		key := strings.TrimPrefix(r.URL.Path, "/naija-media/")
+		f.paths = append(f.paths, r.URL.Path)
+		path := r.URL.Path
+		if f.prefix != "" {
+			if !strings.HasPrefix(path, f.prefix+"/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			path = strings.TrimPrefix(path, f.prefix)
+		}
+		key := strings.TrimPrefix(path, "/naija-media/")
 		switch r.Method {
 		case http.MethodHead:
 			info, ok := f.objects[key]
@@ -154,6 +230,40 @@ func TestHeadAndDeleteAgainstFakeS3(t *testing.T) {
 		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/") ||
 			!strings.Contains(auth, "Signature=") {
 			t.Fatalf("bad authorization header %q", auth)
+		}
+	}
+}
+
+// HEAD/DELETE (upload confirm + cleanup) must also keep the
+// endpoint path prefix; the fake 404s without it, as Supabase does.
+func TestHeadAndDeleteKeepEndpointPathPrefix(t *testing.T) {
+	fake := &fakeS3{
+		prefix: "/storage/v1/s3",
+		objects: map[string]ObjectInfo{
+			"uploads/c1/audio/track.mp3": {SizeBytes: 999, ContentType: "audio/mpeg", ETag: "xyz"},
+		},
+	}
+	server := httptest.NewServer(fake.handler())
+	defer server.Close()
+	// Trailing slash on purpose: must not become //naija-media.
+	c := testClient(server.URL + "/storage/v1/s3/")
+
+	info, err := c.Head(context.Background(), "uploads/c1/audio/track.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SizeBytes != 999 {
+		t.Fatalf("head = %+v", info)
+	}
+	if err := c.Delete(context.Background(), "uploads/c1/audio/track.mp3"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != "uploads/c1/audio/track.mp3" {
+		t.Fatalf("deleted = %v", fake.deleted)
+	}
+	for _, p := range fake.paths {
+		if want := "/storage/v1/s3/naija-media/uploads/c1/audio/track.mp3"; p != want {
+			t.Errorf("request path = %q, want %q", p, want)
 		}
 	}
 }

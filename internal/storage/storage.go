@@ -8,7 +8,10 @@
 // SigV4 is implemented with the standard library only, like the
 // original upload presign it replaces — no AWS SDK dependency for
 // four operations. Path-style addressing ({endpoint}/{bucket}/{key})
-// is what R2 expects.
+// is what R2 expects. The endpoint may itself carry a path prefix —
+// Supabase Storage is https://<ref>.storage.supabase.co/storage/v1/s3
+// — and that prefix is part of every request URL and of the SigV4
+// canonical URI; dropping it 404s every operation.
 package storage
 
 import (
@@ -34,8 +37,8 @@ var ErrNotFound = errors.New("storage: object not found")
 var ErrNotConfigured = errors.New("storage: not configured")
 
 type Client struct {
-	Endpoint   string // e.g. https://<account>.r2.cloudflarestorage.com
-	Region     string // "auto" for R2
+	Endpoint   string // e.g. https://<account>.r2.cloudflarestorage.com or https://<ref>.storage.supabase.co/storage/v1/s3
+	Region     string // "auto" for R2; the project region (e.g. eu-west-1) for Supabase
 	Bucket     string
 	AccessKey  string
 	SecretKey  string
@@ -74,6 +77,27 @@ func (c *Client) httpClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second}
 }
 
+// parseEndpoint validates the configured endpoint. A trailing slash
+// is fine (canonicalURI trims it); scheme and host are required.
+func (c *Client) parseEndpoint() (*url.URL, error) {
+	endpoint, err := url.Parse(strings.TrimSpace(c.Endpoint))
+	if err != nil || endpoint.Host == "" ||
+		(endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+		return nil, fmt.Errorf("storage: bad endpoint %q", c.Endpoint)
+	}
+	return endpoint, nil
+}
+
+// canonicalURI is the SigV4 canonical URI for one object: the
+// endpoint's own path prefix ("/storage/v1/s3" on Supabase, empty on
+// R2) followed by path-style /{bucket}/{key}, each segment encoded
+// once. The same string is the request URL path, so what is signed
+// is exactly what is sent.
+func (c *Client) canonicalURI(endpoint *url.URL, objectKey string) string {
+	prefix := strings.TrimRight(endpoint.EscapedPath(), "/")
+	return prefix + "/" + uriEncodePath(c.Bucket+"/"+objectKey)
+}
+
 // PublicURL is the unsigned CDN URL for an object, or "" when no
 // public base is configured. Only posters/covers should use it: a
 // public base makes every key in the bucket readable by anyone who
@@ -108,9 +132,9 @@ func (c *Client) presign(method, objectKey, contentType string, ttl time.Duratio
 	if !c.Configured() {
 		return "", ErrNotConfigured
 	}
-	endpoint, err := url.Parse(strings.TrimSuffix(c.Endpoint, "/"))
-	if err != nil || endpoint.Host == "" {
-		return "", fmt.Errorf("storage: bad endpoint %q", c.Endpoint)
+	endpoint, err := c.parseEndpoint()
+	if err != nil {
+		return "", err
 	}
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
@@ -130,7 +154,7 @@ func (c *Client) presign(method, objectKey, contentType string, ttl time.Duratio
 		canonicalHeaders = "content-type:" + contentType + "\n" + canonicalHeaders
 	}
 
-	canonicalURI := "/" + uriEncodePath(c.Bucket+"/"+objectKey)
+	canonicalURI := c.canonicalURI(endpoint, objectKey)
 	query := url.Values{
 		"X-Amz-Algorithm":     {"AWS4-HMAC-SHA256"},
 		"X-Amz-Credential":    {c.AccessKey + "/" + credentialScope},
@@ -215,15 +239,15 @@ func (c *Client) doSigned(ctx context.Context, method, objectKey string) (*http.
 	if !c.Configured() {
 		return nil, ErrNotConfigured
 	}
-	endpoint, err := url.Parse(strings.TrimSuffix(c.Endpoint, "/"))
-	if err != nil || endpoint.Host == "" {
-		return nil, fmt.Errorf("storage: bad endpoint %q", c.Endpoint)
+	endpoint, err := c.parseEndpoint()
+	if err != nil {
+		return nil, err
 	}
 	now := c.now()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
 	credentialScope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, c.region())
-	canonicalURI := "/" + uriEncodePath(c.Bucket+"/"+objectKey)
+	canonicalURI := c.canonicalURI(endpoint, objectKey)
 	payloadHash := sha256Hex("")
 
 	canonicalRequest := strings.Join([]string{
